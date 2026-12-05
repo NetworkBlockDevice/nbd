@@ -154,14 +154,14 @@
  */
 #define _cleanup_(x) __attribute__((__cleanup__(x)))
 static inline void g_freep(void *p) {
-        g_free(*(void**) p);
+	g_free(*(void**) p);
 }
 #define _cleanup_g_free_ _cleanup_(g_freep)
 #define DEFINE_TRIVIAL_CLEANUP_FUNC(type, func)	\
-        static inline void func##p(type *p) {	\
-                if (*p)				\
-                        func(*p);		\
-        }
+	static inline void func##p(type *p) {	\
+		if (*p)				\
+			func(*p);		\
+	}
 DEFINE_TRIVIAL_CLEANUP_FUNC(GKeyFile*, g_key_file_free)
 DEFINE_TRIVIAL_CLEANUP_FUNC(gchar **, g_strfreev)
 
@@ -249,24 +249,23 @@ bool logged_oversized=false;  /**< whether we logged oversized requests already 
  * Type of configuration file values
  **/
 typedef enum {
-	PARAM_INT,		/**< This parameter is an integer */
-	PARAM_INT64,		/**< This parameter is an integer */
-    PARAM_STRING,	/**< This parameter is a string */
-	PARAM_BOOL,		/**< This parameter is a boolean */
+	PARAM_INT,      /**< This parameter is an integer */
+	PARAM_INT64,    /**< This parameter is an integer */
+	PARAM_STRING,   /**< This parameter is a string */
+	PARAM_BOOL,     /**< This parameter is a boolean */
 } PARAM_TYPE;
 
 /**
  * Configuration file values
  **/
 typedef struct {
-    gchar *paramname;   /**< Name of the parameter, as it appears in the config file */
-    gboolean required;	/**< Whether this is a required (as opposed to optional) parameter */
-	PARAM_TYPE ptype;	/**< Type of the parameter. */
-	gpointer target;	/**< Pointer to where the data of this
-				  parameter should be written. If ptype is
-				  PARAM_BOOL, the data is or'ed rather than
-				  overwritten. */
-    gint flagval;		/**< Flag mask for this parameter in case ptype is PARAM_BOOL. */
+	gchar *paramname;   /**< Name of the parameter, as it appears in the config file */
+	gboolean required;  /**< Whether this is a required (as opposed to optional) parameter */
+	PARAM_TYPE ptype;   /**< Type of the parameter. */
+	gpointer target;    /**< Pointer to where the data of this
+	                         parameter should be written. If ptype is
+	                         PARAM_BOOL, the data is or'ed rather than overwritten. */
+	gint flagval;      /**< Flag mask for this parameter in case ptype is PARAM_BOOL. */
 } PARAM;
 
 /**
@@ -368,7 +367,7 @@ static void socket_read(CLIENT* client, void *buf, size_t len) {
  **/
 static inline void consume(CLIENT* c, size_t len, void * buf, size_t bufsiz) {
 	while (len>0) {
-        const size_t curlen = (len>bufsiz)?bufsiz:len;
+		const size_t curlen = (len>bufsiz)?bufsiz:len;
 		socket_read(c, buf, curlen);
 		len -= curlen;
 	}
@@ -542,7 +541,7 @@ SERVER* cmdline(int argc, char *argv[], struct generic_conf *genconf) {
 	int i=0;
 	int nonspecial=0;
 	int c;
-    const struct option long_options[] = {
+	const struct option long_options[] = {
 		{"read-only", no_argument, NULL, 'r'},
 		{"multi-file", no_argument, NULL, 'm'},
 		{"copy-on-write", no_argument, NULL, 'c'},
@@ -640,14 +639,14 @@ SERVER* cmdline(int argc, char *argv[], struct generic_conf *genconf) {
 			break;
 		case 'c':
 			serve->flags |=F_COPYONWRITE;
-		        break;
+			break;
 		case 'n':
 			nodaemon = 1;
-		        break;
+			break;
 		case 'd':
 			dontfork = 1;
 			nodaemon = 1;
-		        break;
+			break;
 		case 'C':
 			g_free(config_file_pos);
 			config_file_pos=g_strdup(optarg);
@@ -827,7 +826,7 @@ GArray* parse_cfile(gchar* f, struct generic_conf *const genconf, bool expect_ge
 		{ "splice",	FALSE,	PARAM_BOOL,	&(s.flags),		F_SPLICE},
 	};
 	const int lp_size=sizeof(lp)/sizeof(PARAM);
-        struct generic_conf genconftmp;
+	struct generic_conf genconftmp;
 	PARAM gp[] = {
 		{ "user",	FALSE, PARAM_STRING,	&(genconftmp.user),       0 },
 		{ "group",	FALSE, PARAM_STRING,	&(genconftmp.group),      0 },
@@ -860,16 +859,16 @@ GArray* parse_cfile(gchar* f, struct generic_conf *const genconf, bool expect_ge
 	gint i;
 	gint j;
 
-        memset(&genconftmp, 0, sizeof(struct generic_conf));
+	memset(&genconftmp, 0, sizeof(struct generic_conf));
 
 	genconftmp.tlsprio = "NORMAL:+VERS-TLS-ALL:-VERS-TLS1.0:+VERS-TLS1.1:%SERVER_PRECEDENCE";
 
-        if (genconf) {
-                /* Use the passed configuration values as defaults. The
-                 * parsing algorithm below updates all parameter targets
-                 * found from configuration files. */
-                memcpy(&genconftmp, genconf, sizeof(struct generic_conf));
-        }
+	if (genconf) {
+		/* Use the passed configuration values as defaults. The
+		 * parsing algorithm below updates all parameter targets
+		 * found from configuration files. */
+		memcpy(&genconftmp, genconf, sizeof(struct generic_conf));
+	}
 
 	cfile = g_key_file_new();
 	retval = g_array_new(FALSE, TRUE, sizeof(SERVER*));
@@ -1050,11 +1049,11 @@ GArray* parse_cfile(gchar* f, struct generic_conf *const genconf, bool expect_ge
 		g_set_error(e, NBDS_ERR, NBDS_ERR_CFILE_NO_EXPORTS, "The config file does not specify any exports");
 	}
 
-        if (genconf) {
-                /* Return the updated generic configuration through the
-                 * pointer parameter. */
-                memcpy(genconf, &genconftmp, sizeof(struct generic_conf));
-        }
+	if (genconf) {
+		/* Return the updated generic configuration through the
+		 * pointer parameter. */
+		memcpy(genconf, &genconftmp, sizeof(struct generic_conf));
+	}
 
 	return retval;
 }
@@ -1069,7 +1068,7 @@ GArray* parse_cfile(gchar* f, struct generic_conf *const genconf, bool expect_ge
  * is severely wrong)
  **/
 static void sigchld_handler(const int s G_GNUC_UNUSED) {
-        is_sigchld_caught = 1;
+	is_sigchld_caught = 1;
 }
 
 /**
@@ -1109,7 +1108,7 @@ static void sigterm_handler(const int s G_GNUC_UNUSED) {
  * is severely wrong).
  **/
 static void sighup_handler(const int s G_GNUC_UNUSED) {
-        is_sighup_caught = 1;
+	is_sighup_caught = 1;
 }
 
 static void sigusr1_handler(const int s G_GNUC_UNUSED) {
@@ -1136,7 +1135,7 @@ int get_filepos(CLIENT *client, off_t a, int* fhandle, off_t* foffset, size_t* m
 		return -1;
 
 	/* Open separate file for treefiles */
-        if (client->server->flags & F_TREEFILES) {
+	if (client->server->flags & F_TREEFILES) {
 		*foffset = a % TREEPAGESIZE;
 		*maxbytes = (( 1 + (a/TREEPAGESIZE) ) * TREEPAGESIZE) - a; // start position of next block
 		*fhandle = open_treefile(client->exportname, ((client->server->flags & F_READONLY) ? O_RDONLY : O_RDWR), client->exportsize,a, &client->lock);
@@ -1243,7 +1242,7 @@ ssize_t rawexpwrite(off_t a, const char *buf, size_t len, CLIENT *client, int fu
 #endif
 	}
 	/* close file pointer in case of treefiles */
-        if (client->server->flags & F_TREEFILES) {
+	if (client->server->flags & F_TREEFILES) {
 		close(fhandle);
 	}
 	return retval;
@@ -1444,7 +1443,7 @@ ssize_t rawexpread(off_t a, char *buf, size_t len, CLIENT *client) {
 	DEBUG("(READ from fd %d offset %llu len %u), ", fhandle, (long long unsigned int)foffset, (unsigned int)len);
 
 	retval = pread(fhandle, buf, len, foffset);
-        if (client->server->flags & F_TREEFILES) {
+	if (client->server->flags & F_TREEFILES) {
 		close(fhandle);
 	}
 	return retval;
@@ -1722,15 +1721,15 @@ int expwrite_zeroes(struct nbd_request* req, CLIENT* client, int fua) {
 int expflush(CLIENT *client) {
 	gint i;
 
-        if (client->server->flags & F_COPYONWRITE) {
+	if (client->server->flags & F_COPYONWRITE) {
 		return fsync(client->difffile);
 	}
 
-        if (client->server->flags & F_WAIT) {
+	if (client->server->flags & F_WAIT) {
 		return fsync(client->difffile);
 	}
 
-        if (client->server->flags & F_TREEFILES ) {
+	if (client->server->flags & F_TREEFILES ) {
 		// all we can do is force sync the entire filesystem containing the tree
 		if (client->server->flags & F_READONLY)
 			return 0;
@@ -1918,8 +1917,7 @@ int set_peername(int net, CLIENT *client) {
 	if(ai) {
 		freeaddrinfo(ai);
 	}
-        msg(LOG_INFO, "connect from %s, assigned file is %s",
-            peername, client->exportname);
+	msg(LOG_INFO, "connect from %s, assigned file is %s", peername, client->exportname);
 	client->clientname=g_strdup(peername);
 	return 0;
 }
@@ -2033,7 +2031,7 @@ bool setupexport(CLIENT* client) {
 		 * Calculate file sizes as we go to get total size. */
 		for(i=0; ; i++) {
 			FILE_INFO fi;
-		        _cleanup_g_free_ gchar *tmpname = NULL;
+			_cleanup_g_free_ gchar *tmpname = NULL;
 			_cleanup_g_free_ gchar* error_string = NULL;
 
 			if (i)
@@ -2282,7 +2280,7 @@ static bool commit_client(CLIENT* client, SERVER* server) {
 		return false;
 	}
 	if (pthread_rwlock_init(&client->export_lock, NULL)){
-                msg(LOG_ERR, "Unable to initialize write lock");
+		msg(LOG_ERR, "Unable to initialize write lock");
 		return false;
 	}
 	/* Check whether we exceeded the maximum number of allowed
@@ -2306,16 +2304,15 @@ static bool commit_client(CLIENT* client, SERVER* server) {
 	}
 
 	/* Check whether the client is listed in the authfile */
-        if (set_peername(client->net, client)) {
-                msg(LOG_ERR, "Failed to set peername");
+	if (set_peername(client->net, client)) {
+		msg(LOG_ERR, "Failed to set peername");
 		return false;
-        }
+	}
 
-        if (!authorized_client(client)) {
-                msg(LOG_INFO, "Client '%s' is not authorized to access",
-                    client->clientname);
+	if (!authorized_client(client)) {
+		msg(LOG_INFO, "Client '%s' is not authorized to access", client->clientname);
 		return false;
-        }
+	}
 
 	/* Set up the transactionlog, if we need one */
 	if (client->server->transactionlog && (client->transactionlogfd == -1))
@@ -3150,139 +3147,140 @@ void destroy_pid_t(gpointer data) {
 }
 
 static pid_t spawn_child(int* socket) {
-        pid_t pid;
-        sigset_t newset;
-        sigset_t oldset;
+	pid_t pid;
+	sigset_t newset;
+	sigset_t oldset;
 	int sockets[2];
 
-        sigemptyset(&newset);
-        sigaddset(&newset, SIGCHLD);
-        sigaddset(&newset, SIGTERM);
-        sigprocmask(SIG_BLOCK, &newset, &oldset);
+	sigemptyset(&newset);
+	sigaddset(&newset, SIGCHLD);
+	sigaddset(&newset, SIGTERM);
+	sigprocmask(SIG_BLOCK, &newset, &oldset);
 	socketpair(AF_UNIX, SOCK_STREAM, 0, sockets);
-        pid = fork();
-        if (pid < 0) {
-                msg(LOG_ERR, "Could not fork (%s)", strerror(errno));
-                close(sockets[0]);
-                close(sockets[1]);
-                goto out;
-        }
-        if (pid > 0) { /* Parent */
-                pid_t *pidp;
+	pid = fork();
+	if (pid < 0) {
+		msg(LOG_ERR, "Could not fork (%s)", strerror(errno));
+		close(sockets[0]);
+		close(sockets[1]);
+		goto out;
+	}
 
-                pidp = g_malloc(sizeof(pid_t));
-                *pidp = pid;
+	if (pid > 0) { /* Parent */
+		pid_t *pidp;
+		pidp = g_malloc(sizeof(pid_t));
+		*pidp = pid;
 		*socket = sockets[1];
 		close(sockets[0]);
-                g_hash_table_insert(children, pidp, pidp);
-                goto out;
-        }
-        /* Child */
+		g_hash_table_insert(children, pidp, pidp);
+		goto out;
+	}
+
+	/* Child */
 	*socket = sockets[0];
 	close(sockets[1]);
-        /* Child's signal disposition is reset to default. */
-        signal(SIGCHLD, SIG_DFL);
-        signal(SIGTERM, SIG_DFL);
-        signal(SIGHUP, SIG_DFL);
-        sigemptyset(&oldset);
+	/* Child's signal disposition is reset to default. */
+	signal(SIGCHLD, SIG_DFL);
+	signal(SIGTERM, SIG_DFL);
+	signal(SIGHUP, SIG_DFL);
+	sigemptyset(&oldset);
+
 out:
-        sigprocmask(SIG_SETMASK, &oldset, NULL);
-        return pid;
+	sigprocmask(SIG_SETMASK, &oldset, NULL);
+	return pid;
 }
 
 static int
 socket_accept(const int sock)
 {
-        struct sockaddr_storage addrin;
-        socklen_t addrinlen = sizeof(addrin);
-        int net;
+	struct sockaddr_storage addrin;
+	socklen_t addrinlen = sizeof(addrin);
+	int net;
 
-        net = accept(sock, (struct sockaddr *) &addrin, &addrinlen);
-        if (net < 0) {
-                err_nonfatal("Failed to accept socket connection: %m");
-        }
+	net = accept(sock, (struct sockaddr *) &addrin, &addrinlen);
+	if (net < 0) {
+		err_nonfatal("Failed to accept socket connection: %m");
+	}
 
-        return net;
+	return net;
 }
 
 static void
 handle_modern_connection(GArray *const servers, const int sock, struct generic_conf *genconf)
 {
-        int net;
-        pid_t pid;
-        CLIENT *client = NULL;
-        int sock_flags_old;
-        int sock_flags_new;
+	int net;
+	pid_t pid;
+	CLIENT *client = NULL;
+	int sock_flags_old;
+	int sock_flags_new;
 
-        net = socket_accept(sock);
-        if (net < 0)
-                return;
+	net = socket_accept(sock);
+	if (net < 0)
+		return;
 
-        if (!dontfork) {
-                pid = spawn_child(&commsocket);
-                if (pid) {
-                        if (pid > 0) {
-                                msg(LOG_INFO, "Spawned a child process");
+	if (!dontfork) {
+		pid = spawn_child(&commsocket);
+		if (pid) {
+			if (pid > 0) {
+				msg(LOG_INFO, "Spawned a child process");
 				g_array_append_val(childsocks, commsocket);
 			}
-                        if (pid < 0)
-                                msg(LOG_ERR, "Failed to spawn a child process");
-                        close(net);
-                        return;
-                }
-                /* Child just continues. */
-        }
+			if (pid < 0)
+				msg(LOG_ERR, "Failed to spawn a child process");
+			close(net);
+			return;
+		}
+		/* Child just continues. */
+	}
 	tpool = g_thread_pool_new(handle_request, NULL, genconf->threads, FALSE, NULL);
 
-        sock_flags_old = fcntl(net, F_GETFL, 0);
-        if (sock_flags_old == -1) {
-                msg(LOG_ERR, "Failed to get socket flags");
-                goto handler_err;
-        }
+	sock_flags_old = fcntl(net, F_GETFL, 0);
+	if (sock_flags_old == -1) {
+		msg(LOG_ERR, "Failed to get socket flags");
+		goto handler_err;
+	}
 
-        sock_flags_new = sock_flags_old & ~O_NONBLOCK;
-        if (sock_flags_new != sock_flags_old &&
-            fcntl(net, F_SETFL, sock_flags_new) == -1) {
-                msg(LOG_ERR, "Failed to set socket to blocking mode");
-                goto handler_err;
-        }
+	sock_flags_new = sock_flags_old & ~O_NONBLOCK;
+	if (sock_flags_new != sock_flags_old && fcntl(net, F_SETFL, sock_flags_new) == -1) {
+		msg(LOG_ERR, "Failed to set socket to blocking mode");
+		goto handler_err;
+	}
 
-        client = negotiate(net, servers, genconf);
-        if (!client) {
-                msg(LOG_ERR, "Modern initial negotiation failed");
-                goto handler_err;
-        }
+	client = negotiate(net, servers, genconf);
+	if (!client) {
+		msg(LOG_ERR, "Modern initial negotiation failed");
+		goto handler_err;
+	}
 
-        if (!dontfork) {
-                int i;
+	if (!dontfork) {
+		int i;
 
-                /* Free all root server resources here, because we are
-                 * currently in the child process serving one specific
-                 * connection. These are not simply needed anymore. */
-                g_hash_table_destroy(children);
-                children = NULL;
-                for (i = 0; i < modernsocks->len; i++) {
-                        close(g_array_index(modernsocks, int, i));
-                }
-                g_array_free(modernsocks, TRUE);
+		/* Free all root server resources here, because we are
+		 * currently in the child process serving one specific
+		 * connection. These are not simply needed anymore. */
+		g_hash_table_destroy(children);
+		children = NULL;
+		for (i = 0; i < modernsocks->len; i++) {
+			close(g_array_index(modernsocks, int, i));
+		}
+		g_array_free(modernsocks, TRUE);
 
-                /* Now that we are in the child process after a
-                 * succesful negotiation, we do not need the list of
-                 * servers anymore, get rid of it.*/
-                g_array_free(servers, FALSE);
-        }
+		/* Now that we are in the child process after a
+		 * succesful negotiation, we do not need the list of
+		 * servers anymore, get rid of it.*/
+		g_array_free(servers, FALSE);
+	}
 
-        msg(LOG_INFO, "Starting to serve");
-        mainloop_threaded(client);
-        exit(EXIT_SUCCESS);
+	msg(LOG_INFO, "Starting to serve");
+	mainloop_threaded(client);
+	exit(EXIT_SUCCESS);
 
 handler_err:
 	close(net);
-        g_free(client);
+	g_free(client);
 
-        if (!dontfork) {
-                exit(EXIT_FAILURE);
-        }
+	if (!dontfork) {
+		exit(EXIT_FAILURE);
+	}
 }
 
 static int handle_childname(GArray* servers, int socket)
@@ -3338,16 +3336,16 @@ exit:
  **/
 static int get_index_by_servename(const gchar *const servename,
                                   const GArray *const servers) {
-        int i;
+	int i;
 
-        for (i = 0; i < servers->len; ++i) {
-                const SERVER* server = g_array_index(servers, SERVER*, i);
+	for (i = 0; i < servers->len; ++i) {
+		const SERVER* server = g_array_index(servers, SERVER*, i);
 
-                if (strcmp(servename, server->servename) == 0)
-                        return i;
-        }
+		if (strcmp(servename, server->servename) == 0)
+			return i;
+	}
 
-        return -1;
+	return -1;
 }
 
 /**
@@ -3362,32 +3360,32 @@ static int get_index_by_servename(const gchar *const servename,
  *         case of an error
  **/
 static int append_new_servers(GArray *const servers, struct generic_conf *genconf, GError **const gerror) {
-        int i;
-        GArray *new_servers;
-        const int old_len = servers->len;
-        int retval = -1;
+	int i;
+	GArray *new_servers;
+	const int old_len = servers->len;
+	int retval = -1;
 
-        new_servers = parse_cfile(config_file_pos, genconf, true, gerror);
-        if(tpool) g_thread_pool_set_max_threads(tpool, genconf->threads, NULL);
-        if(!new_servers)
-                goto out;
+	new_servers = parse_cfile(config_file_pos, genconf, true, gerror);
+	if(tpool) g_thread_pool_set_max_threads(tpool, genconf->threads, NULL);
+	if(!new_servers)
+		goto out;
 
-        for(i = 0; i < new_servers->len; ++i) {
-                SERVER *new_server = g_array_index(new_servers, SERVER*, i);
+	for(i = 0; i < new_servers->len; ++i) {
+		SERVER *new_server = g_array_index(new_servers, SERVER*, i);
 
-                if (new_server->servename
-                    && -1 == get_index_by_servename(new_server->servename,
-                                                    servers)) {
+		if (new_server->servename
+		    && -1 == get_index_by_servename(new_server->servename, servers)) {
 			serve_inc_ref(new_server);
 			g_array_append_val(servers, new_server);
-                }
-        }
+		}
+	}
 
-        retval = servers->len - old_len;
+	retval = servers->len - old_len;
+
 out:
-        g_array_free(new_servers, TRUE);
+	g_array_free(new_servers, TRUE);
 
-        return retval;
+	return retval;
 }
 
 void serveloop(GArray* servers, struct generic_conf *genconf) G_GNUC_NORETURN;
@@ -3466,40 +3464,36 @@ void serveloop(GArray* servers, struct generic_conf *genconf) {
 			}
 		}
 
-                /* SIGHUP causes the root server process to reconfigure
-                 * itself and add new export servers for each newly
-                 * found export configuration group, i.e. spawn new
-                 * server processes for each previously non-existent
-                 * export. This does not alter old runtime configuration
-                 * but just appends new exports. */
-                if (is_sighup_caught) {
-                        int n;
-                        GError *gerror = NULL;
+		/* SIGHUP causes the root server process to reconfigure
+		 * itself and add new export servers for each newly
+		 * found export configuration group, i.e. spawn new
+		 * server processes for each previously non-existent
+		 * export. This does not alter old runtime configuration
+		 * but just appends new exports. */
+		if (is_sighup_caught) {
+			int n;
+			GError *gerror = NULL;
 
-                        msg(LOG_INFO, "reconfiguration request received");
-                        is_sighup_caught = 0; /* Reset to allow catching
-                                               * it again. */
+			msg(LOG_INFO, "reconfiguration request received");
+			is_sighup_caught = 0; /* Reset to allow catching
+			                       * it again. */
 
-                        n = append_new_servers(servers, genconf, &gerror);
-                        if (n == -1)
-                                msg(LOG_ERR, "failed to append new servers: %s",
-                                    gerror->message);
+			n = append_new_servers(servers, genconf, &gerror);
+			if (n == -1)
+				msg(LOG_ERR, "failed to append new servers: %s", gerror->message);
 
-                        for (i = servers->len - n; i < servers->len; ++i) {
-                                const SERVER *server = g_array_index(servers,
-                                                                    SERVER*, i);
-
-                                msg(LOG_INFO, "reconfigured new server: %s",
-                                    server->servename);
-                        }
-                }
+			for (i = servers->len - n; i < servers->len; ++i) {
+				const SERVER *server = g_array_index(servers, SERVER*, i);
+				msg(LOG_INFO, "reconfigured new server: %s", server->servename);
+			}
+		}
 
 		memcpy(&rset, &mset, sizeof(fd_set));
-		max=mmax;
+		max = mmax;
 		for(i=0;i<childsocks->len;i++) {
 			int sock = g_array_index(childsocks, int, i);
 			FD_SET(sock, &rset);
-			max=sock>max?sock:max;
+			max = sock>max ? sock : max;
 		}
 
 		if (pselect(max + 1, &rset, NULL, NULL, NULL, &original_mask) > 0) {
@@ -3547,27 +3541,27 @@ int dosockopts(const int socket, GError **const gerror) {
 
 	/* lose the pesky "Address already in use" error message */
 	if (setsockopt(socket,SOL_SOCKET,SO_REUSEADDR,&yes,sizeof(int)) == -1) {
-                g_set_error(gerror, NBDS_ERR, NBDS_ERR_SO_REUSEADDR,
-                            "failed to set socket option SO_REUSEADDR: %s",
-                            strerror(errno));
-                return -1;
+		g_set_error(gerror, NBDS_ERR, NBDS_ERR_SO_REUSEADDR,
+			    "failed to set socket option SO_REUSEADDR: %s",
+			    strerror(errno));
+		return -1;
 	}
 	l.l_onoff = 1;
 	l.l_linger = 10;
 	if (setsockopt(socket,SOL_SOCKET,SO_LINGER,&l,sizeof(l)) == -1) {
-                g_set_error(gerror, NBDS_ERR, NBDS_ERR_SO_LINGER,
-                            "failed to set socket option SO_LINGER: %s",
-                            strerror(errno));
-                return -1;
+		g_set_error(gerror, NBDS_ERR, NBDS_ERR_SO_LINGER,
+			    "failed to set socket option SO_LINGER: %s",
+			    strerror(errno));
+		return -1;
 	}
 	if (setsockopt(socket,SOL_SOCKET,SO_KEEPALIVE,&yes,sizeof(int)) == -1) {
-                g_set_error(gerror, NBDS_ERR, NBDS_ERR_SO_KEEPALIVE,
-                            "failed to set socket option SO_KEEPALIVE: %s",
-                            strerror(errno));
-                return -1;
+		g_set_error(gerror, NBDS_ERR, NBDS_ERR_SO_KEEPALIVE,
+			    "failed to set socket option SO_KEEPALIVE: %s",
+			    strerror(errno));
+		return -1;
 	}
 
-        return 0;
+	return 0;
 }
 
 int open_unix(const gchar *const sockname, GError **const gerror) {
@@ -3612,13 +3606,13 @@ out:
 }
 
 int open_modern(const gchar *const addr, const gchar *const port,
-                GError **const gerror) {
+		GError **const gerror) {
 	struct addrinfo hints;
 	struct addrinfo* ai = NULL;
 	struct addrinfo* ai_bak = NULL;
 	struct sock_flags;
 	int e;
-        int retval = -1;
+	int retval = -1;
 	int sock = -1;
 	_cleanup_(g_strfreevp) gchar** addrs;
 	gchar const* l_addr = addr;
@@ -3702,16 +3696,16 @@ int open_modern(const gchar *const addr, const gchar *const port,
 		}
 	}
 
-        retval = 0;
+	retval = 0;
 out:
 
-        if (retval == -1 && sock >= 0) {
-                close(sock);
-        }
+	if (retval == -1 && sock >= 0) {
+		close(sock);
+	}
 	if(ai_bak)
 		freeaddrinfo(ai_bak);
 
-        return retval;
+	return retval;
 }
 
 /**
@@ -3725,8 +3719,7 @@ void setup_servers(GArray *const servers, const gchar *const modernaddr,
 	if(unixsock != NULL) {
 		GError* gerror = NULL;
 		if(open_unix(unixsock, &gerror) == -1) {
-			msg(LOG_ERR, "failed to setup servers: %s",
-					gerror->message);
+			msg(LOG_ERR, "failed to setup servers: %s", gerror->message);
 			g_clear_error(&gerror);
 			exit(EXIT_FAILURE);
 		}
@@ -3734,8 +3727,7 @@ void setup_servers(GArray *const servers, const gchar *const modernaddr,
 	if (((flags & F_DUAL_LISTEN) != 0) || (unixsock == NULL)) {
 		GError *gerror = NULL;
 		if (open_modern(modernaddr, modernport, &gerror) == -1) {
-			msg(LOG_ERR, "failed to setup servers: %s",
-				gerror->message);
+			msg(LOG_ERR, "failed to setup servers: %s", gerror->message);
 			g_clear_error(&gerror);
 			exit(EXIT_FAILURE);
 		}
@@ -3774,41 +3766,41 @@ void setup_servers(GArray *const servers, const gchar *const modernaddr,
  **/
 #if !defined(NODAEMON)
 void daemonize() {
-        pid_t child=fork();
-        if(child < 0) {
+	pid_t child=fork();
+	if(child < 0) {
 		err("fork");
 	} else if(child > 0) {
-                exit(EXIT_SUCCESS);
+		exit(EXIT_SUCCESS);
 	} else {
-                if(setsid() < 0) {
-                        err("setsid");
-                }
-        }
-        if(chdir("/")<0) {
-                err("chdir");
-        }
+		if(setsid() < 0) {
+			err("setsid");
+		}
+	}
+	if(chdir("/")<0) {
+		err("chdir");
+	}
 	if(!*pidfname) {
 		strncpy(pidfname, "/var/run/nbd-server.pid", 255);
 	}
-        int newfd;
-        if((newfd = open("/dev/null", O_RDWR)) < 0) {
-                err("open");
-        }
-        if(dup2(0, newfd) < 0) {
-                err("dup2 stdin");
-        }
-        if(dup2(1, newfd) < 0) {
-                err("dup2 stdout");
-        }
-        if(dup2(2, newfd) < 0) {
-                err("dup2 stderr");
-        }
-        child=fork();
-        if(child < 0) {
-                err("fork");
-        } else if(child > 0) {
-                exit(EXIT_SUCCESS);
-        }
+	int newfd;
+	if((newfd = open("/dev/null", O_RDWR)) < 0) {
+		err("open");
+	}
+	if(dup2(0, newfd) < 0) {
+		err("dup2 stdin");
+	}
+	if(dup2(1, newfd) < 0) {
+		err("dup2 stdout");
+	}
+	if(dup2(2, newfd) < 0) {
+		err("dup2 stderr");
+	}
+	child=fork();
+	if(child < 0) {
+		err("fork");
+	} else if(child > 0) {
+		exit(EXIT_SUCCESS);
+	}
 	FILE*pidf=fopen(pidfname, "w");
 	if(pidf) {
 		fprintf(pidf,"%d\n", (int)getpid());
@@ -3865,29 +3857,29 @@ void glib_message_syslog_redirect(const gchar *log_domain,
                                   const gchar *message,
                                   gpointer user_data)
 {
-    int level=LOG_DEBUG;
+	int level=LOG_DEBUG;
 
-    switch( log_level )
-    {
-      case G_LOG_FLAG_FATAL:
-      case G_LOG_LEVEL_CRITICAL:
-      case G_LOG_LEVEL_ERROR:
-        level=LOG_ERR;
-        break;
-      case G_LOG_LEVEL_WARNING:
-        level=LOG_WARNING;
-        break;
-      case G_LOG_LEVEL_MESSAGE:
-      case G_LOG_LEVEL_INFO:
-        level=LOG_INFO;
-        break;
-      case G_LOG_LEVEL_DEBUG:
-        level=LOG_DEBUG;
-	break;
-      default:
-        level=LOG_ERR;
-    }
-    syslog(level, "%s", message);
+	switch( log_level )
+	{
+		case G_LOG_FLAG_FATAL:
+		case G_LOG_LEVEL_CRITICAL:
+		case G_LOG_LEVEL_ERROR:
+			level=LOG_ERR;
+			break;
+		case G_LOG_LEVEL_WARNING:
+			level=LOG_WARNING;
+			break;
+		case G_LOG_LEVEL_MESSAGE:
+		case G_LOG_LEVEL_INFO:
+			level=LOG_INFO;
+			break;
+		case G_LOG_LEVEL_DEBUG:
+			level=LOG_DEBUG;
+			break;
+		default:
+		level=LOG_ERR;
+	}
+	syslog(level, "%s", message);
 }
 #endif
 
@@ -3915,19 +3907,19 @@ int main(int argc, char *argv[]) {
 	serve=cmdline(argc, argv, &genconf);
 
 	genconf.threads = 4;
-        servers = parse_cfile(config_file_pos, &genconf, true, &gerr);
+	servers = parse_cfile(config_file_pos, &genconf, true, &gerr);
 
-        /* Update global variables with parsed values. This will be
-         * removed once we get rid of global configuration variables. */
-        glob_flags   |= genconf.flags;
+	/* Update global variables with parsed values. This will be
+	 * removed once we get rid of global configuration variables. */
+	glob_flags   |= genconf.flags;
 
 	if(serve) {
 		g_array_append_val(servers, serve);
 	}
 
 	if(!servers || !servers->len) {
-                if(gerr && !(gerr->domain == NBDS_ERR
-                            && gerr->code == NBDS_ERR_CFILE_NOTFOUND)) {
+		if(gerr && !(gerr->domain == NBDS_ERR
+			    && gerr->code == NBDS_ERR_CFILE_NOTFOUND)) {
 			g_warning("Could not parse config file: %s", gerr->message);
 		}
 	}
@@ -3935,7 +3927,7 @@ int main(int argc, char *argv[]) {
 		g_warning("Specifying an export on the command line no longer uses the oldstyle protocol.");
 	}
 
-	if((!serve) && (!servers||!servers->len)) {
+	if((!serve) && (!servers || !servers->len)) {
 		if(gerr)
 			g_message("No configured exports; quitting.");
 		exit(EXIT_FAILURE);
