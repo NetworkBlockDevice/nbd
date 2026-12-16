@@ -118,6 +118,7 @@
 #include "backend.h"
 #include "treefiles.h"
 #include "nbd-helper.h"
+#include "string_replace.h"
 
 #ifdef WITH_SDP
 #include <sdp_inet.h>
@@ -427,12 +428,12 @@ static void unlock_logsem(CLIENT *client) {
  * @param file the file name we're about to export
  **/
 int do_run(gchar* command, gchar* file) {
-	_cleanup_g_free_ gchar* cmd = NULL;
 	int retval=0;
 
 	if(command && *command) {
-		cmd = g_strdup_printf(command, file);
-		retval=system(cmd);
+		_cleanup_g_free_ gchar* quoted_file = g_shell_quote(file);
+		_cleanup_g_free_ gchar* repl_cmd = string_replace(command, quoted_file);
+		retval = system(repl_cmd ? repl_cmd : command);
 	}
 	return retval;
 }
