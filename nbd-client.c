@@ -18,6 +18,7 @@
  *	Suriya Soutmun <darksolar@gmail.com>
  */
 
+#define _GNU_SOURCE /* for struct ucred */
 #include "config.h"
 #include "nbd.h"
 
@@ -39,7 +40,9 @@
 #include <errno.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <time.h>
+#include <poll.h>
 
 #if HAVE_NETLINK
 #include "nbd-netlink.h"
@@ -140,6 +143,7 @@ static int callback(struct nl_msg *msg, void *arg) {
 	if (!msg_attr[NBD_ATTR_INDEX])
 		err("Did not receive index from the kernel\n");
 	index = nla_get_u32(msg_attr[NBD_ATTR_INDEX]);
+	*(int *)arg = (int)index;
 	printf("Connected /dev/nbd%d\n", (int)index);
 	return NL_OK;
 }
@@ -159,8 +163,10 @@ static struct nl_sock *get_nbd_socket(int *driver_id) {
 	return socket;
 }
 
-static void netlink_configure(int index, int *sockfds, uint16_t flags,
-			      const char *identifier) {
+/* Returns the index of the configured device, which is chosen by the kernel if
+ * the requested index is negative. */
+static int netlink_configure(int index, int *sockfds, uint16_t flags,
+			     const char *identifier) {
 	struct nl_sock *socket;
 	struct nlattr *sock_attr;
 	struct nl_msg *msg;
@@ -168,7 +174,7 @@ static void netlink_configure(int index, int *sockfds, uint16_t flags,
 	int ret;
 
 	socket = get_nbd_socket(&driver_id);
-	nl_socket_modify_cb(socket, NL_CB_VALID, NL_CB_CUSTOM, callback, NULL);
+	nl_socket_modify_cb(socket, NL_CB_VALID, NL_CB_CUSTOM, callback, &index);
 
 	msg = nlmsg_alloc();
 	if (!msg)
@@ -210,9 +216,10 @@ static void netlink_configure(int index, int *sockfds, uint16_t flags,
 			err_code("Failed to setup device, check dmesg\n", ret);
 		}
 	}
-	return;
+	return index;
 nla_put_failure:
 	err("Failed to create netlink message\n");
+	return -1;
 }
 
 static void netlink_disconnect(char *nbddev) {
@@ -250,9 +257,10 @@ nla_put_failure:
 	err("Failed to create netlink message\n");
 }
 #else
-static void netlink_configure(int index, int *sockfds, uint16_t flags,
-			      const char *identifier)
+static int netlink_configure(int index, int *sockfds, uint16_t flags,
+			     const char *identifier)
 {
+	return -1;
 }
 
 static void netlink_disconnect(char *nbddev)
@@ -938,6 +946,69 @@ void negotiate(int *sockp, uint16_t *flags, uint32_t needed_flags, uint32_t clie
 	free(rep);
 }
 
+static void go_daemon(void) {
+	/* The parent exits without flushing its buffers */
+	fflush(stdout);
+	if (daemon(0,0) < 0)
+		err("Cannot detach from terminal");
+}
+
+/* Tell the service manager, if any, that the device is ready to be used. This
+ * is what sd_pid_notify() does; it is simple enough not to need libsystemd.
+ *
+ * The message is sent on behalf of main_pid, as by default systemd ignores
+ * messages that do not come from the main process of the service. */
+static void notify_ready(pid_t main_pid) {
+	static const char state[] = "READY=1";
+	const char *path = getenv("NOTIFY_SOCKET");
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	struct iovec iov = { .iov_base = (void *)state, .iov_len = sizeof(state) - 1 };
+	union {
+		struct cmsghdr hdr;
+		char buf[CMSG_SPACE(sizeof(struct ucred))];
+	} control;
+	struct msghdr msg = {
+		.msg_name = &addr,
+		.msg_iov = &iov,
+		.msg_iovlen = 1,
+	};
+	size_t len;
+	int fd;
+
+	/* Only filesystem and abstract sockets are supported */
+	if (!path || (path[0] != '/' && path[0] != '@'))
+		return;
+	len = strlen(path);
+	if (len >= sizeof(addr.sun_path)) {
+		err_nonfatal("NOTIFY_SOCKET is too long, ignoring");
+		return;
+	}
+	memcpy(addr.sun_path, path, len);
+	if (path[0] == '@')
+		addr.sun_path[0] = '\0';
+	msg.msg_namelen = offsetof(struct sockaddr_un, sun_path) + len;
+
+	if (main_pid != getpid()) {
+		struct ucred creds = { .pid = main_pid, .uid = getuid(), .gid = getgid() };
+		struct cmsghdr *cmsg;
+
+		memset(&control, 0, sizeof(control));
+		msg.msg_control = &control;
+		msg.msg_controllen = sizeof(control);
+		cmsg = CMSG_FIRSTHDR(&msg);
+		cmsg->cmsg_level = SOL_SOCKET;
+		cmsg->cmsg_type = SCM_CREDENTIALS;
+		cmsg->cmsg_len = CMSG_LEN(sizeof(creds));
+		memcpy(CMSG_DATA(cmsg), &creds, sizeof(creds));
+	}
+
+	fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	if (fd < 0 || sendmsg(fd, &msg, MSG_NOSIGNAL) < 0)
+		err_nonfatal("Could not notify the service manager: %m");
+	if (fd >= 0)
+		close(fd);
+}
+
 #if HAVE_NETLINK
 #include <sys/select.h>
 
@@ -1104,7 +1175,7 @@ static void cleanup_persist_connection(persist_connection_t *persist_conn) {
 }
 
 /* Main persist mode loop */
-static int persist_mode_main(int device_index, int *initial_sockfds, uint16_t connection_flags) {
+static int persist_mode_main(int device_index, int *initial_sockfds, uint16_t connection_flags, bool force_fork) {
 	struct nl_sock *mcast_socket = NULL;
 	persist_connection_t persist_conn;
 	int driver_id;
@@ -1167,6 +1238,14 @@ static int persist_mode_main(int device_index, int *initial_sockfds, uint16_t co
 
 	fprintf(stderr, "Persist mode active, monitoring device %d\n", device_index);
 
+	/* Only detach now, so that any setup error is seen by our caller */
+	if (force_fork)
+		go_daemon();
+
+	/* We may be here for a long time, so don't sit on buffered messages */
+	fflush(stdout);
+	notify_ready(getpid());
+
 	/* Main monitoring loop */
 	while (1) {
 		fd_set readfds;
@@ -1222,6 +1301,35 @@ static int persist_mode_main(int device_index, int *initial_sockfds, uint16_t co
 }
 
 #endif /* HAVE_NETLINK */
+
+/* Wait until all connections of a netlink-configured device are gone. The
+ * kernel shuts down a socket when the device is disconnected or when the
+ * connection is lost; as we still hold a reference to the sockets, we see
+ * either one as a hangup. */
+static void wait_for_disconnect(int device_index, int *sockfds) {
+	char devname[32];
+	int i;
+
+	/* We may be here for a long time, so don't sit on buffered messages */
+	fflush(stdout);
+	notify_ready(getpid());
+
+	for (i = 0; i < cur_client->nconn; i++) {
+		/* POLLHUP is always reported, no need to ask for it */
+		struct pollfd pfd = { .fd = sockfds[i], .events = 0 };
+
+		do {
+			if (poll(&pfd, 1, -1) < 0 && errno != EINTR)
+				err("Poll failed while waiting for disconnect: %m");
+		} while (!(pfd.revents & (POLLHUP | POLLNVAL)));
+	}
+
+	/* If the connection was lost, then the kernel keeps the device
+	 * configured. Clean it up, so that it can be used again. This does
+	 * nothing if the device was already disconnected. */
+	snprintf(devname, sizeof devname, "nbd%d", device_index);
+	netlink_disconnect(devname);
+}
 
 bool get_from_config() {
 	bool retval = false;
@@ -1339,9 +1447,9 @@ void usage(char* errmsg, ...) {
 		fprintf(stderr, "%s version %s\n", PROG_NAME, PACKAGE_VERSION);
 	}
 #if HAVE_NETLINK
-	fprintf(stderr, "Usage: nbd-client -name|-N name host [port] nbd_device\n\t[-block-size|-b block size] [-timeout|-t timeout] [-swap|-s]\n\t[-persist|-p] [-nofork|-n] [-systemd-mark|-m] [-i ident|-nonetlink|-L]\n\t[-readonly|-R] [-size|-B bytes] [-preinit|-P]\n");
+	fprintf(stderr, "Usage: nbd-client -name|-N name host [port] nbd_device\n\t[-block-size|-b block size] [-timeout|-t timeout] [-swap|-s]\n\t[-persist|-p] [-fork|-f|-nofork|-n] [-systemd-mark|-m] [-i ident|-nonetlink|-L]\n\t[-readonly|-R] [-size|-B bytes] [-preinit|-P]\n");
 #else
-	fprintf(stderr, "Usage: nbd-client -name|-N name host [port] nbd_device\n\t[-block-size|-b block size] [-timeout|-t timeout] [-swap|-s]\n\t[-persist|-p] [-nofork|-n] [-systemd-mark|-m]\n\t[-readonly|-R] [-size|-B bytes] [-preinit|-P]\n");
+	fprintf(stderr, "Usage: nbd-client -name|-N name host [port] nbd_device\n\t[-block-size|-b block size] [-timeout|-t timeout] [-swap|-s]\n\t[-persist|-p] [-fork|-f|-nofork|-n] [-systemd-mark|-m]\n\t[-readonly|-R] [-size|-B bytes] [-preinit|-P]\n");
 #endif
 	fprintf(stderr, "Or   : nbd-client -u (with same arguments as above)\n");
 	fprintf(stderr, "Or   : nbd-client nbdX\n");
@@ -1379,7 +1487,7 @@ void disconnect(char* device) {
 int main(int argc, char *argv[]) {
 	char* port=NBD_DEFAULT_PORT;
 	int sock, nbd;
-	int G_GNUC_UNUSED nofork=0; // if -dNOFORK
+	bool G_GNUC_UNUSED nofork; // if -dNOFORK
 	pid_t main_pid;
 	uint16_t flags = 0;
 	uint16_t needed_flags=0;
@@ -1403,6 +1511,8 @@ int main(int argc, char *argv[]) {
 	// Use refactored argument parsing
 	parse_result_t parse_result = parse_nbd_client_args(argc, argv, cur_client);
 	
+	nofork = parse_result.nofork;
+
 	// Update identifier and netlink from parsing results
 #if HAVE_NETLINK
 	if (parse_result.identifier) {
@@ -1489,9 +1599,7 @@ int main(int argc, char *argv[]) {
 	if (!cur_client->tlshostn && cur_client->hostn && !cur_client->b_unix)
 		cur_client->tlshostn = strdup(cur_client->hostn);
 
-	if (netlink)
-		nofork = 1;
-	else if (identifier) {
+	if (!netlink && identifier) {
 		fprintf(stderr, "E: identifier is only useful with netlink\n");
 		exit(EXIT_FAILURE);
 	}
@@ -1564,22 +1672,31 @@ int main(int argc, char *argv[]) {
 			if (sscanf(local_dev, "nbd%d", &index) != 1)
 				err("Invalid nbd device target\n");
 		}
-		netlink_configure(index, sockfds, flags, identifier);
+		index = netlink_configure(index, sockfds, flags, identifier);
 		
 		/* If persist mode is enabled, start the monitoring loop */
 		if (cur_client->persist) {
-			return persist_mode_main(index, sockfds, flags);
+			return persist_mode_main(index, sockfds, flags, parse_result.force_fork);
 		}
-		
+
+		/* By default we leave the device to the kernel and exit, but both
+		 * -fork and -nofork need a process that lives as long as the
+		 * connection does. */
+		if (parse_result.force_fork)
+			go_daemon();
+		if (parse_result.force_fork || nofork)
+			wait_for_disconnect(index, sockfds);
+
 		return 0;
 	}
 	/* Go daemon */
 
 #ifndef NOFORK
 	if(!nofork) {
-		if (daemon(0,0) < 0)
-			err("Cannot detach from terminal");
+		go_daemon();
 	}
+	/* Don't let the child below print our buffered messages again */
+	fflush(stdout);
 
 	memset(&sa, 0, sizeof(sa));
 	sa.sa_handler = SIG_IGN;
@@ -1625,6 +1742,7 @@ int main(int argc, char *argv[]) {
 			if(open(cur_client->dev, O_RDONLY) < 0) {
 				perror("could not open device for updating partition table");
 			}
+			notify_ready(main_pid);
 			exit(0);
 		}
 #endif

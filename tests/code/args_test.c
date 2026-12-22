@@ -221,6 +221,48 @@ void test_netlink_options() {
     free_client_fields(&client);
 }
 
+void test_fork_options() {
+    printf("\n=== Testing fork and nofork options ===\n");
+
+    CLIENT client;
+    char *spellings[] = {"-nofork", "-n"};
+
+    for (int i = 0; i < 2; i++) {
+        init_client(&client);
+        char *argv[] = {"nbd-client", spellings[i], "nbd0"};
+        parse_result_t result = parse_nbd_client_args(3, argv, &client);
+
+        TEST_ASSERT(result.nofork, "Should set nofork flag");
+        TEST_ASSERT(!result.should_exit, "Should not exit for nofork");
+        TEST_ASSERT_STR_EQ(client.hostn, "nbd0", "Device should still be parsed");
+        free_client_fields(&client);
+    }
+
+    init_client(&client);
+    char *argv[] = {"nbd-client", "nbd0"};
+    parse_result_t result = parse_nbd_client_args(2, argv, &client);
+    TEST_ASSERT(!result.nofork, "Should not set nofork flag by default");
+    TEST_ASSERT(!result.force_fork, "Should not set force_fork flag by default");
+    free_client_fields(&client);
+
+    char *fork_spellings[] = {"-fork", "-f"};
+    for (int i = 0; i < 2; i++) {
+        init_client(&client);
+        char *argv2[] = {"nbd-client", fork_spellings[i], "nbd0"};
+        result = parse_nbd_client_args(3, argv2, &client);
+        TEST_ASSERT(result.force_fork, "Should set force_fork flag");
+        TEST_ASSERT(!result.nofork, "Should not set nofork flag for fork");
+        TEST_ASSERT(!result.should_exit, "Should not exit for fork");
+        free_client_fields(&client);
+    }
+
+    init_client(&client);
+    char *argv3[] = {"nbd-client", "-fork", "-nofork", "nbd0"};
+    result = parse_nbd_client_args(4, argv3, &client);
+    TEST_ASSERT(result.should_exit && result.exit_code == 1, "Should reject fork combined with nofork");
+    free_client_fields(&client);
+}
+
 void test_error_cases() {
     printf("\n=== Testing error cases ===\n");
     
@@ -263,6 +305,7 @@ int main() {
     test_list_exports();
     test_version();
     test_netlink_options();
+    test_fork_options();
     test_error_cases();
     
     // Print summary

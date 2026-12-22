@@ -18,6 +18,8 @@ typedef struct {
     bool need_disconnect;
     bool list_exports;
     bool show_version;
+    bool nofork;
+    bool force_fork;
 #if HAVE_NETLINK
     char *identifier;
     bool nonetlink;

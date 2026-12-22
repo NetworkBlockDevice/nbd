@@ -62,6 +62,7 @@ manpage.1: manpage.sgml
       <arg>-sdp</arg>
       <arg>-swap</arg>
       <arg>-persist</arg>
+      <arg>-fork</arg>
       <arg>-nofork</arg>
       <arg>-nonetlink</arg>
       <arg>-systemd-mark</arg>
@@ -85,6 +86,7 @@ manpage.1: manpage.sgml
       <arg>-sdp</arg>
       <arg>-swap</arg>
       <arg>-persist</arg>
+      <arg>-fork</arg>
       <arg>-nofork</arg>
       <arg>-nonetlink</arg>
       <arg>-systemd-mark</arg>
@@ -359,15 +361,48 @@ manpage.1: manpage.sgml
 	</listitem>
       </varlistentry>
       <varlistentry>
+	<term><option>-fork</option></term>
+	<term><option>-f</option></term>
+	<listitem>
+	  <para>Specifies that the NBD client should always detach and
+	  daemonize itself once the device has been set up, leaving a
+	  process running in the background. Without this option, whether
+	  that happens depends on the other options: when the netlink
+	  interface is used, nbd-client by default exits without leaving
+	  a process behind, or stays in the foreground if
+	  <option>-persist</option> is active.</para>
+	  <para>The background process runs until the device is
+	  disconnected or the connection to the server is lost, except
+	  that with <option>-persist</option> it keeps running in order to
+	  reconnect. This option cannot be combined with
+	  <option>-nofork</option>.</para>
+	</listitem>
+      </varlistentry>
+      <varlistentry>
         <term><option>-nofork</option></term>
 	<term><option>-n</option></term>
 	<listitem>
 	  <para>Specifies that the NBD client should not detach and
-	  daemonize itself. This is mostly useful for debugging.</para>
+	  daemonize itself, but stay in the foreground until the device
+	  is disconnected or the connection to the server is lost (with
+	  <option>-persist</option>, it keeps running in order to
+	  reconnect). This is useful for debugging, or when running nbd-client under a
+	  service manager.</para>
 	  <para>
-	    Note that nbd-client will still fork once to trigger an
-	    update to the device node's partition table. It is not
-	    possible to disable this.
+	    If the <varname>NOTIFY_SOCKET</varname> environment variable is
+	    set, nbd-client reports to the service manager when the device
+	    is ready to be used. This allows running it from a systemd
+	    service with <literal>Type=notify</literal>.
+	  </para>
+	  <para>
+	    When the netlink interface is used, the kernel manages the
+	    device by itself, and killing nbd-client does not disconnect
+	    the device; use the <option>-d</option> option for that.
+	  </para>
+	  <para>
+	    When the netlink interface is not used, nbd-client will still
+	    fork once to trigger an update to the device node's partition
+	    table. It is not possible to disable this.
 	  </para>
 	</listitem>
       </varlistentry>
