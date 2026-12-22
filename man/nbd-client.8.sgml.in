@@ -290,7 +290,11 @@ manpage.1: manpage.sgml
 	  <para>When this option is specified, &dhpackage; will
 	    immediately try to reconnect an nbd device if the
 	    connection ever drops unexpectedly due to a lost
-	    server or something similar.</para>
+	    server or something similar. It keeps trying until it
+	    succeeds, or until the device is disconnected using the
+	    <option>-d</option> option. If the size of the export
+	    has changed when reconnecting, &dhpackage; disconnects
+	    the device and exits.</para>
 	</listitem>
       </varlistentry>
       <varlistentry>

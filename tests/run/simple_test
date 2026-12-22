@@ -481,6 +481,7 @@ EOF
 
 		# nbd-client needs cwrap for the socket connection plus the libnl mock
 		# for netlink. Combine the inherited preloads with the mock library.
+		SERVER_PRELOAD="$LD_PRELOAD"
 		MOCK_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD }$(pwd)/libnl_mock.so"
 		export LD_PRELOAD="$MOCK_PRELOAD"
 
@@ -511,6 +512,7 @@ EOF
 
 		# Test 3: With -persist, a matching link-dead notification triggers reconnection
 		echo "Testing persist mode reconnection on matching link dead..."
+		export MOCK_DEVICE_CONNECTED=1
 		MOCK_PERSIST_TRIGGER=1 MOCK_PERSIST_INDEX=0 \
 		timeout 8s ../../nbd-client -N export 127.0.0.1 /dev/nbd0 -persist -dead-timeout 30 >${tmpdir}/persist_match.out 2>&1
 		if grep -q "Reconfigure message validation passed" ${tmpdir}/persist_match.out; then
@@ -534,6 +536,41 @@ EOF
 		else
 			echo "✗ persist mode did not receive/ignore link dead for another device"
 			cat ${tmpdir}/persist_mismatch.out
+			retval=1
+		fi
+
+		# Test 5: With -persist, the client exits if the device was
+		# disconnected by the user rather than reconnecting it
+		echo "Testing persist mode exits when the device is disconnected..."
+		unset MOCK_DEVICE_CONNECTED
+		MOCK_PERSIST_TRIGGER=1 MOCK_PERSIST_INDEX=0 \
+		timeout 8s ../../nbd-client -N export 127.0.0.1 /dev/nbd0 -persist -dead-timeout 30 >${tmpdir}/persist_disconnect.out 2>&1
+		ret=$?
+		if [ $ret -eq 0 ] && ! grep -q "Reconfigure message validation passed" ${tmpdir}/persist_disconnect.out; then
+			echo "✓ persist mode exited when the device was disconnected"
+		else
+			echo "✗ persist mode did not exit when the device was disconnected (exit code $ret)"
+			cat ${tmpdir}/persist_disconnect.out
+			retval=1
+		fi
+
+		# Test 6: With -persist, the client keeps trying if the server closes
+		# the connection during negotiation, here because the export is gone
+		echo "Testing persist mode retries after a failed negotiation..."
+		sed 's/^\[export\]/[other]/' ${conffile} > ${conffile}.other
+		( sleep 1.5
+		  LD_PRELOAD="$SERVER_PRELOAD"; export LD_PRELOAD
+		  kill $(cat ${pidfile}); sleep 0.3
+		  ../../nbd-server -C ${conffile}.other -p ${pidfile} ) &
+		MOCK_PERSIST_TRIGGER=1 MOCK_PERSIST_INDEX=0 MOCK_PERSIST_DELAY=3 MOCK_DEVICE_CONNECTED=1 \
+		timeout 8s ../../nbd-client -N export 127.0.0.1 /dev/nbd0 -persist -dead-timeout 30 >${tmpdir}/persist_retry.out 2>&1
+		ret=$?
+		wait
+		if [ $ret -eq 124 ] && grep -q "Reconnection attempt 2" ${tmpdir}/persist_retry.out; then
+			echo "✓ persist mode retried after a failed negotiation"
+		else
+			echo "✗ persist mode did not retry after a failed negotiation (exit code $ret)"
+			cat ${tmpdir}/persist_retry.out
 			retval=1
 		fi
 
