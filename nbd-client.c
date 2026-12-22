@@ -1361,6 +1361,23 @@ void usage(char* errmsg, ...) {
 	fprintf(stderr, "Bug reports and general discussion should go to %s\n", PACKAGE_BUGREPORT);
 }
 
+/* Users may specify "nbd0" rather than "/dev/nbd0", and get_from_config() strips
+ * the directory. Netlink only needs the number, but for the ioctl interface we
+ * have to open the device, so make sure we have the full path. */
+static char *get_device_path(char *dev) {
+	static const char dir[] = "/dev/";
+	char *path;
+
+	if (!dev || strncmp(dev, "nbd", 3) || strchr(dev, '/'))
+		return dev;
+	path = malloc(sizeof(dir) + strlen(dev));
+	if (!path)
+		err("Cannot allocate device path");
+	strcpy(path, dir);
+	strcat(path, dev);
+	return path;
+}
+
 void disconnect(char* device) {
 	int nbd = open(device, O_RDWR);
 
@@ -1436,7 +1453,7 @@ int main(int argc, char *argv[]) {
 		if (netlink)
 			netlink_disconnect(cur_client->dev);
 		else
-			disconnect(cur_client->dev);
+			disconnect(get_device_path(cur_client->dev));
 		exit(EXIT_SUCCESS);
 	}
 
@@ -1508,6 +1525,7 @@ int main(int argc, char *argv[]) {
 	}
 
 	if(!(opts & NBDC_DO_LIST) && !netlink) {
+		cur_client->dev = get_device_path(cur_client->dev);
 		nbd = open(cur_client->dev, O_RDWR);
 		if (nbd < 0)
 			err("Cannot open NBD: %m\nPlease ensure the 'nbd' module is loaded.");
