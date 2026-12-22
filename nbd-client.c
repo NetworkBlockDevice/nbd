@@ -60,6 +60,8 @@
 #include "args.h"
 
 CLIENT* cur_client;
+/* cur_client as it was before we started reading nbdtab */
+static CLIENT initial_client;
 extern FILE *yyin, *yyout;
 bool found_config = false;
 bool parse_error = false;
@@ -107,11 +109,8 @@ void nbdtab_commit_line(char *devn, char *hostn, char *exportname) {
 		cur_client->name = exportname;
 	} else {
 		if(!found_config) {
-			char *tmp = cur_client->dev;
-			memset(cur_client, 0, sizeof(CLIENT));
-			cur_client->bs = 512;
-			cur_client->nconn = 1;
-			cur_client->dev = tmp;
+			/* Not our device, forget about its options */
+			*cur_client = initial_client;
 		}
 	}
 	return;
@@ -1236,6 +1235,7 @@ bool get_from_config() {
 		perror("could not open config file");
 		goto out;
 	}
+	initial_client = *cur_client;
 	yyparse();
 
 	if(!found_config || parse_error) {
