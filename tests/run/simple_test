@@ -436,35 +436,40 @@ EOF
 		PID=$!
 		sleep $DELAY
 
-		export LD_PRELOAD="$(pwd)/libnl_mock.so"
+		# nbd-client needs cwrap for the socket connection plus the libnl mock
+		# for netlink. Combine the inherited preloads with the mock library.
+		MOCK_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD }$(pwd)/libnl_mock.so"
+		export LD_PRELOAD="$MOCK_PRELOAD"
+
+		retval=0
+		set +e
 
 		# Test nbd-client connect
-		../../nbd-client -N export 127.0.0.1 /dev/nbd0 2>&1 | head -10
+		../../nbd-client -N export 127.0.0.1 /dev/nbd0 >${tmpdir}/connect.out 2>&1
 		connect_ret=$?
 
 		# Test nbd-client disconnect
-		../../nbd-client -d /dev/nbd0 2>&1 | head -5
+		../../nbd-client -d /dev/nbd0 >${tmpdir}/disconnect.out 2>&1
 		disconnect_ret=$?
 
-		retval=0
-
-		# Connect should succeed or fail gracefully
-		if [ $connect_ret -eq 0 ]; then
+		# Both should succeed, and send a valid message to the kernel
+		if [ $connect_ret -eq 0 ] && grep -q "Connect message validation passed" ${tmpdir}/connect.out; then
 			echo "✓ nbd-client connect test passed"
-		elif [ $connect_ret -eq 1 ] || [ $connect_ret -eq 2 ]; then
-			echo "✓ nbd-client connect test passed (expected failure)"
 		else
-			echo "✗ nbd-client connect test failed with unexpected code: $connect_ret"
+			echo "✗ nbd-client connect test failed with code: $connect_ret"
+			cat ${tmpdir}/connect.out
 			retval=1
 		fi
 
-		# Disconnect should succeed or fail gracefully
-		if [ $disconnect_ret -eq 0 ] || [ $disconnect_ret -eq 1 ]; then
+		if [ $disconnect_ret -eq 0 ] && grep -q "Disconnect message validation passed" ${tmpdir}/disconnect.out; then
 			echo "✓ nbd-client disconnect test passed"
 		else
 			echo "✗ nbd-client disconnect test failed with code: $disconnect_ret"
+			cat ${tmpdir}/disconnect.out
 			retval=1
 		fi
+
+		set -e
 		;;
 	*/persist)
 		# Test persist mode with netlink interface
