@@ -40,7 +40,7 @@ parse_result_t parse_nbd_client_args(int argc, char *argv[], CLIENT *client) {
     int nonspecial = 0;
     char *port = NBD_DEFAULT_PORT;
     
-    static const char *short_opts = "-B:b:c:d:gH:hlnN:PpRSst:uVxy:T:C"
+    static const char *short_opts = "-B:b:c:d:fgH:hlnN:PpRSst:uVxy:T:C"
 #if HAVE_NETLINK
 	"i:L"
 #endif
@@ -54,6 +54,7 @@ parse_result_t parse_nbd_client_args(int argc, char *argv[], CLIENT *client) {
         {"connections", required_argument, NULL, 'C'},
         {"disconnect", required_argument, NULL, 'd'},
         {"certfile", required_argument, NULL, 'F'},
+        {"fork", no_argument, NULL, 'f'},
         {"no-optgo", no_argument, NULL, 'g'},
         {"help", no_argument, NULL, 'h'},
         {"tlshostname", required_argument, NULL, 'H'},
@@ -152,6 +153,9 @@ blocksize:
             result.need_disconnect = true;
             client->dev = optarg;
             break;
+        case 'f':
+            result.force_fork = true;
+            break;
         case 'g':
             client->no_optgo = true;
             break;
@@ -178,7 +182,7 @@ blocksize:
             // systemd mark - ignore for parsing test
             break;
         case 'n':
-            // nofork - ignore for parsing test
+            result.nofork = true;
             break;
         case 'N':
             client->name = optarg;
@@ -230,6 +234,11 @@ timeout:
             usage_error(&result, "option eaten by 42 mice");
             return result;
         }
+    }
+
+    if(result.nofork && result.force_fork) {
+        usage_error(&result, "-fork and -nofork cannot be used together");
+        return result;
     }
 
     // Handle post-parsing logic for nbdtab functionality

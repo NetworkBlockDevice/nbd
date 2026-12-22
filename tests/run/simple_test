@@ -539,6 +539,71 @@ EOF
 
 		set -e
 		;;
+	*/nofork)
+		# Test -nofork with the netlink interface
+		cat > ${conffile} <<EOF
+[generic]
+[export]
+	exportname = $tmpnam
+EOF
+		../../nbd-server -C ${conffile} -p ${pidfile} &
+		PID=$!
+		sleep $DELAY
+
+		MOCK_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD }$(pwd)/libnl_mock.so"
+		export LD_PRELOAD="$MOCK_PRELOAD"
+
+		retval=0
+		set +e
+
+		# Test 1: Without -nofork, the client exits after configuring the device
+		timeout 3s ../../nbd-client -N export 127.0.0.1 /dev/nbd0 >${tmpdir}/nofork_without.out 2>&1
+		ret=$?
+		if [ $ret -eq 0 ]; then
+			echo "✓ client exits without -nofork"
+		else
+			echo "✗ client without -nofork returned $ret, expected 0"
+			cat ${tmpdir}/nofork_without.out
+			retval=1
+		fi
+
+		# Test 2: With -nofork, the client keeps running while connected
+		timeout 3s ../../nbd-client -nofork -N export 127.0.0.1 /dev/nbd0 >${tmpdir}/nofork_with.out 2>&1
+		ret=$?
+		if [ $ret -eq 124 ]; then
+			echo "✓ client stays in the foreground with -nofork"
+		else
+			echo "✗ client with -nofork returned $ret, expected it to keep running"
+			cat ${tmpdir}/nofork_with.out
+			retval=1
+		fi
+
+		# Test 3: With -fork, the client returns but leaves a process behind,
+		# both with and without -persist. Find it through the fd 9 that
+		# it inherits.
+		for opt in "" "-persist"; do
+			marker=${tmpdir}/fork_marker$opt
+			timeout 3s ../../nbd-client -fork $opt -N export 127.0.0.1 /dev/nbd0 >${tmpdir}/fork.out 2>&1 9>$marker
+			ret=$?
+			bgpid=""
+			for fd in /proc/[0-9]*/fd/9; do
+				if [ "$(readlink $fd 2>/dev/null)" = "$(readlink -f $marker)" ]; then
+					bgpid=${fd#/proc/}
+					bgpid=${bgpid%%/*}
+				fi
+			done
+			if [ $ret -eq 0 ] && [ -n "$bgpid" ]; then
+				echo "✓ client forks to the background with -fork $opt"
+			else
+				echo "✗ client with -fork $opt returned $ret, background pid '$bgpid'"
+				cat ${tmpdir}/fork.out
+				retval=1
+			fi
+			[ -n "$bgpid" ] && kill $bgpid
+		done
+
+		set -e
+		;;
 	*)
 		echo "E: unknown test $1"
 		exit 1
