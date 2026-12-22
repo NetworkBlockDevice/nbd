@@ -18,6 +18,7 @@
  *	Suriya Soutmun <darksolar@gmail.com>
  */
 
+#define _GNU_SOURCE /* for struct ucred */
 #include "config.h"
 #include "nbd.h"
 
@@ -39,6 +40,7 @@
 #include <errno.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <time.h>
 #include <poll.h>
 
@@ -951,6 +953,62 @@ static void go_daemon(void) {
 		err("Cannot detach from terminal");
 }
 
+/* Tell the service manager, if any, that the device is ready to be used. This
+ * is what sd_pid_notify() does; it is simple enough not to need libsystemd.
+ *
+ * The message is sent on behalf of main_pid, as by default systemd ignores
+ * messages that do not come from the main process of the service. */
+static void notify_ready(pid_t main_pid) {
+	static const char state[] = "READY=1";
+	const char *path = getenv("NOTIFY_SOCKET");
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	struct iovec iov = { .iov_base = (void *)state, .iov_len = sizeof(state) - 1 };
+	union {
+		struct cmsghdr hdr;
+		char buf[CMSG_SPACE(sizeof(struct ucred))];
+	} control;
+	struct msghdr msg = {
+		.msg_name = &addr,
+		.msg_iov = &iov,
+		.msg_iovlen = 1,
+	};
+	size_t len;
+	int fd;
+
+	/* Only filesystem and abstract sockets are supported */
+	if (!path || (path[0] != '/' && path[0] != '@'))
+		return;
+	len = strlen(path);
+	if (len >= sizeof(addr.sun_path)) {
+		err_nonfatal("NOTIFY_SOCKET is too long, ignoring");
+		return;
+	}
+	memcpy(addr.sun_path, path, len);
+	if (path[0] == '@')
+		addr.sun_path[0] = '\0';
+	msg.msg_namelen = offsetof(struct sockaddr_un, sun_path) + len;
+
+	if (main_pid != getpid()) {
+		struct ucred creds = { .pid = main_pid, .uid = getuid(), .gid = getgid() };
+		struct cmsghdr *cmsg;
+
+		memset(&control, 0, sizeof(control));
+		msg.msg_control = &control;
+		msg.msg_controllen = sizeof(control);
+		cmsg = CMSG_FIRSTHDR(&msg);
+		cmsg->cmsg_level = SOL_SOCKET;
+		cmsg->cmsg_type = SCM_CREDENTIALS;
+		cmsg->cmsg_len = CMSG_LEN(sizeof(creds));
+		memcpy(CMSG_DATA(cmsg), &creds, sizeof(creds));
+	}
+
+	fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	if (fd < 0 || sendmsg(fd, &msg, MSG_NOSIGNAL) < 0)
+		err_nonfatal("Could not notify the service manager: %m");
+	if (fd >= 0)
+		close(fd);
+}
+
 #if HAVE_NETLINK
 #include <sys/select.h>
 
@@ -1184,6 +1242,10 @@ static int persist_mode_main(int device_index, int *initial_sockfds, uint16_t co
 	if (force_fork)
 		go_daemon();
 
+	/* We may be here for a long time, so don't sit on buffered messages */
+	fflush(stdout);
+	notify_ready(getpid());
+
 	/* Main monitoring loop */
 	while (1) {
 		fd_set readfds;
@@ -1250,6 +1312,7 @@ static void wait_for_disconnect(int device_index, int *sockfds) {
 
 	/* We may be here for a long time, so don't sit on buffered messages */
 	fflush(stdout);
+	notify_ready(getpid());
 
 	for (i = 0; i < cur_client->nconn; i++) {
 		/* POLLHUP is always reported, no need to ask for it */
@@ -1632,6 +1695,8 @@ int main(int argc, char *argv[]) {
 	if(!nofork) {
 		go_daemon();
 	}
+	/* Don't let the child below print our buffered messages again */
+	fflush(stdout);
 
 	memset(&sa, 0, sizeof(sa));
 	sa.sa_handler = SIG_IGN;
@@ -1677,6 +1742,7 @@ int main(int argc, char *argv[]) {
 			if(open(cur_client->dev, O_RDONLY) < 0) {
 				perror("could not open device for updating partition table");
 			}
+			notify_ready(main_pid);
 			exit(0);
 		}
 #endif

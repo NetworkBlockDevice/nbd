@@ -578,7 +578,33 @@ EOF
 			retval=1
 		fi
 
-		# Test 3: With -fork, the client returns but leaves a process behind,
+		# Test 3: With -nofork, the client notifies the service manager
+		if command -v python3 >/dev/null; then
+			for opt in "" "-persist"; do
+				LD_PRELOAD= python3 - ${tmpdir}/notify$opt >${tmpdir}/notify.out <<EOF &
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+s.bind(sys.argv[1])
+s.settimeout(5)
+print(s.recv(100).decode())
+EOF
+				pypid=$!
+				sleep $DELAY
+				NOTIFY_SOCKET=${tmpdir}/notify$opt timeout 2s ../../nbd-client -nofork $opt -N export 127.0.0.1 /dev/nbd0 >${tmpdir}/notify_client.out 2>&1
+				wait $pypid
+				if grep -qx "READY=1" ${tmpdir}/notify.out; then
+					echo "✓ client notifies the service manager with -nofork $opt"
+				else
+					echo "✗ client did not notify the service manager with -nofork $opt"
+					cat ${tmpdir}/notify_client.out
+					retval=1
+				fi
+			done
+		else
+			echo "python3 not found, skipping notification test"
+		fi
+
+		# Test 4: With -fork, the client returns but leaves a process behind,
 		# both with and without -persist. Find it through the fd 9 that
 		# it inherits.
 		for opt in "" "-persist"; do

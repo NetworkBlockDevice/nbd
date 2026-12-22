@@ -389,6 +389,12 @@ manpage.1: manpage.sgml
 	  reconnect). This is useful for debugging, or when running nbd-client under a
 	  service manager.</para>
 	  <para>
+	    If the <varname>NOTIFY_SOCKET</varname> environment variable is
+	    set, nbd-client reports to the service manager when the device
+	    is ready to be used. This allows running it from a systemd
+	    service with <literal>Type=notify</literal>.
+	  </para>
+	  <para>
 	    When the netlink interface is used, the kernel manages the
 	    device by itself, and killing nbd-client does not disconnect
 	    the device; use the <option>-d</option> option for that.
