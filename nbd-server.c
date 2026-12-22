@@ -3941,17 +3941,6 @@ int main(int argc, char *argv[]) {
 
 #if HAVE_GNUTLS
 	gnutls_global_init();
-	static gnutls_dh_params_t dh_params;
-	gnutls_dh_params_init(&dh_params);
-	gnutls_dh_params_generate2(dh_params,
-				gnutls_sec_param_to_pk_bits(GNUTLS_PK_DH,
-// Renamed in GnuTLS 3.3
-#if GNUTLS_VERSION_NUMBER >= 0x030300
-					GNUTLS_SEC_PARAM_MEDIUM
-#else
-					GNUTLS_SEC_PARAM_NORMAL
-#endif
-					));
 #endif
 
 	if((genconf.modernport != NULL) && strcmp(genconf.modernport, "0")==0) {
