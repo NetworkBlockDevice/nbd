@@ -611,13 +611,13 @@ EOF
 			ret=$?
 			kill "$(cat "${tmpdir}/$port.pid")"
 			# If it reconnects, then it runs until the timeout
-			if [ "$expected" = reconnected ]; then
-				[ $ret -eq 124 ] && grep -q "Reconfigure message validation passed" "$out"
-			else
-				[ $ret -eq 1 ] && grep -q "The export $expected" "$out" &&
-				! grep -q "Reconfigure message validation passed" "$out"
+			result=failed
+			if grep -q "Reconfigure message validation passed" "$out"; then
+				[ $ret -ne 124 ] || result=reconnected
+			elif [ $ret -eq 1 ] && grep -q "The export $expected" "$out"; then
+				result="$expected"
 			fi
-			if [ $? -eq 0 ]; then
+			if [ "$result" = "$expected" ]; then
 				echo "✓ '$old' -> '$new' $*: $expected"
 			else
 				echo "✗ '$old' -> '$new' $*: not $expected (exit code $ret)"
@@ -636,6 +636,9 @@ EOF
 		check 11007 "no longer supports trimming" "trim = true" "" &
 		check 11008 "no longer supports multiple connections" "" "copyonwrite = true" -connections 2 &
 		check 11009 "reconnected" "" "copyonwrite = true" &
+		check 11010 "no longer supports FUA" "flush = true
+	fua = true" "flush = true" &
+		check 11011 "reconnected" "fua = true" "" &
 		wait
 		set -e
 		retval=0

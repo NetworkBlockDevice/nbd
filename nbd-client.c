@@ -1056,29 +1056,39 @@ static bool device_disconnected(int device_index) {
  * up, as they can't be changed when reconnecting. Returns NULL if that is fine
  * with the flags that the export has now, or a description of the problem. */
 static const char *incompatible_flags(uint16_t old_flags, uint16_t new_flags, int nconn) {
+	static const struct {
+		uint16_t flag;
+		bool gained;
+		const char *description;
+	} problems[] = {
+		{ NBD_FLAG_READ_ONLY, true, "is now read-only" },
+		/* The kernel would never flush, so we could lose data */
+		{ NBD_FLAG_SEND_FLUSH, true, "now needs to be flushed" },
+		{ NBD_FLAG_SEND_FLUSH, false, "no longer supports flushing" },
+		{ NBD_FLAG_SEND_FUA, false, "no longer supports FUA" },
+		{ NBD_FLAG_SEND_TRIM, false, "no longer supports trimming" },
+		{ NBD_FLAG_SEND_WRITE_ZEROES, false, "no longer supports writing zeroes" },
+		{ NBD_FLAG_CAN_MULTI_CONN, false, "no longer supports multiple connections" },
+	};
 	uint16_t lost = old_flags & ~new_flags;
 	uint16_t gained = new_flags & ~old_flags;
+	size_t i;
 
 	/* The remaining flags only matter for writing */
 	if (old_flags & NBD_FLAG_READ_ONLY)
 		return NULL;
-	if (gained & NBD_FLAG_READ_ONLY)
-		return "is now read-only";
-	/* The kernel would never flush, so we could lose data */
-	if (gained & NBD_FLAG_SEND_FLUSH)
-		return "now needs to be flushed";
-	if (lost & NBD_FLAG_SEND_FLUSH)
-		return "no longer supports flushing";
 	/* The kernel only uses FUA together with flushes */
-	if ((lost & NBD_FLAG_SEND_FUA) && (old_flags & NBD_FLAG_SEND_FLUSH))
-		return "no longer supports FUA";
-	if (lost & NBD_FLAG_SEND_TRIM)
-		return "no longer supports trimming";
-	if (lost & NBD_FLAG_SEND_WRITE_ZEROES)
-		return "no longer supports writing zeroes";
-	/* A flush might not cover writes from the other connections */
-	if (nconn > 1 && (lost & NBD_FLAG_CAN_MULTI_CONN))
-		return "no longer supports multiple connections";
+	if (!(old_flags & NBD_FLAG_SEND_FLUSH))
+		lost &= ~NBD_FLAG_SEND_FUA;
+	/* With several connections, a flush might not cover writes from the
+	 * other ones any more */
+	if (nconn == 1)
+		lost &= ~NBD_FLAG_CAN_MULTI_CONN;
+
+	for (i = 0; i < sizeof(problems) / sizeof(problems[0]); i++) {
+		if ((problems[i].gained ? gained : lost) & problems[i].flag)
+			return problems[i].description;
+	}
 	return NULL;
 }
 
