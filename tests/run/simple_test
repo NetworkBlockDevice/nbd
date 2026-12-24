@@ -194,6 +194,21 @@ EOF
 		./nbd-tester-client -N export1 -w -f localhost
 		retval=$?
 	;;
+	*/writezeroes)
+		# Test zeroing a range of more than 64MiB
+		cat >${conffile} <<EOF
+[generic]
+[export1]
+	exportname = $tmpnam
+	filesize = 136314880
+	temporary = true
+EOF
+		../../nbd-server -C ${conffile} -p ${pidfile} &
+		PID=$!
+		sleep $DELAY
+		./nbd-tester-client -N export1 -z localhost
+		retval=$?
+	;;
 	*/dirconfig)
 		# config.d-style configuration
 		cat >${conffile} <<EOF

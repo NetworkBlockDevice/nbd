@@ -1706,6 +1706,7 @@ int expwrite_zeroes(struct nbd_request* req, CLIENT* client, int fua) {
 			free(buf);
 			return ret;
 		}
+		a += l;
 		len -= l;
 	}
 	free(buf);

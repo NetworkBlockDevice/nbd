@@ -746,6 +746,34 @@ end:
 	return retval;
 }
 
+/* Send one request, and wait for the reply. Returns -2 if the server reported an
+ * error, and -1 for any other failure. */
+static int do_request(int sock, uint32_t type, uint64_t from, char *buf,
+		      uint32_t len)
+{
+	static uint64_t cookie = 0;
+	struct nbd_request req;
+	int retval = 0;
+
+	req.magic = htonl(NBD_REQUEST_MAGIC);
+	req.type = htonl(type);
+	req.cookie = htonll(++cookie);
+	req.from = htonll(from);
+	req.len = htonl(len);
+	WRITE_ALL_ERR_RT(sock, &req, sizeof(req), err, -1,
+			 "Could not write request: %s", strerror(errno));
+	if ((type & NBD_CMD_MASK_COMMAND) == NBD_CMD_WRITE)
+		WRITE_ALL_ERR_RT(sock, buf, len, err, -1,
+				 "Could not write data: %s", strerror(errno));
+	if ((retval = read_packet_check_header(sock, 0, cookie)) < 0)
+		goto err;
+	if ((type & NBD_CMD_MASK_COMMAND) == NBD_CMD_READ)
+		READ_ALL_ERR_RT(sock, buf, len, err, -1,
+				"Could not read data: %s", strerror(errno));
+err:
+	return retval;
+}
+
 int oversize_test(char *name, int sock, char close_sock, int testflags)
 {
 	int retval = 0;
@@ -824,6 +852,92 @@ int oversize_test(char *name, int sock, char close_sock, int testflags)
 		printf("Received unexpected error\n");
 		retval = -1;
 	}
+err:
+	return retval;
+}
+
+/* The range that zeroes_test() zeroes, and blocks inside and around it */
+#define ZEROES_MIB (1024ULL * 1024)
+#define ZEROES_START 4096ULL
+#define ZEROES_LEN (129 * ZEROES_MIB)
+static const struct {
+	uint64_t offset;
+	bool zeroed;
+} zeroes_blocks[] = {
+	{ 0, false },
+	{ ZEROES_START, true },
+	{ ZEROES_START + 64 * ZEROES_MIB - 4096, true },
+	{ ZEROES_START + 64 * ZEROES_MIB, true },
+	{ ZEROES_START + 128 * ZEROES_MIB - 4096, true },
+	{ ZEROES_START + 128 * ZEROES_MIB, true },
+	{ ZEROES_START + ZEROES_LEN - 4096, true },
+	{ ZEROES_START + ZEROES_LEN, false },
+};
+
+/* Check that a block of zeroes_test() has been zeroed, or that it still has the
+ * original data */
+static int zeroes_check(int sock, uint64_t offset, bool zeroed)
+{
+	char expected[4096], buf[4096];
+	int retval;
+
+	memset(expected, zeroed ? 0 : 0xff, sizeof(expected));
+	if ((retval = do_request(sock, NBD_CMD_READ, offset,
+				 buf, sizeof(buf))) < 0)
+		return retval;
+	if (memcmp(buf, expected, sizeof(buf))) {
+		snprintf(errstr, errstr_len,
+			 "Block at offset %llu should%s have been zeroed",
+			 (unsigned long long)offset, zeroed ? "" : " not");
+		return -1;
+	}
+	return 0;
+}
+
+/* Zero a range that is larger than what the server handles in one go (64MiB),
+ * and check that all of it, and nothing else, is zeroed. */
+int zeroes_test(char *name, int sock, char close_sock, int testflags)
+{
+	char pattern[4096];
+	int serverflags = 0;
+	int retval = 0;
+	size_t i;
+
+	memset(pattern, 0xff, sizeof(pattern));
+
+	if ((sock =
+		 setup_connection_common(sock, name,
+				  CONNECTION_TYPE_FULL,
+				  &serverflags, testflags)) < 0) {
+		g_warning("Could not open socket: %s", errstr);
+		retval = -1;
+		goto err;
+	}
+	if (!(serverflags & NBD_FLAG_SEND_WRITE_ZEROES)) {
+		snprintf(errstr, errstr_len,
+			 "Server did not advertise NBD_FLAG_SEND_WRITE_ZEROES");
+		retval = -1;
+		goto err;
+	}
+
+	for (i = 0; i < G_N_ELEMENTS(zeroes_blocks); i++) {
+		if ((retval = do_request(sock, NBD_CMD_WRITE,
+					 zeroes_blocks[i].offset,
+					 pattern, sizeof(pattern))) < 0)
+			goto err;
+	}
+	if ((retval = do_request(sock, NBD_CMD_WRITE_ZEROES, ZEROES_START,
+				 NULL, ZEROES_LEN)) < 0)
+		goto err;
+	for (i = 0; i < G_N_ELEMENTS(zeroes_blocks); i++) {
+		if ((retval = zeroes_check(sock, zeroes_blocks[i].offset,
+					   zeroes_blocks[i].zeroed)) < 0)
+			goto err;
+	}
+
+	if (close_sock)
+		retval = close_connection(sock, CONNECTION_CLOSE_PROPERLY);
+	g_message("Write zeroes test completed. No errors encountered.");
 err:
 	return retval;
 }
@@ -1752,7 +1866,7 @@ int main(int argc, char **argv)
 		exit(EXIT_FAILURE);
 	}
 	logging(MY_NAME);
-	while ((c = getopt(argc, argv, "FN:t:owfilu:hC:K:A:H:I")) >= 0) {
+	while ((c = getopt(argc, argv, "FN:t:owfilu:hzC:K:A:H:I")) >= 0) {
 		switch (c) {
 		case 1:
 			handle_nonopt(optarg, &hostname, &p);
@@ -1794,6 +1908,9 @@ int main(int argc, char **argv)
 			break;
 		case 'h':
 			test = handshake_test;
+			break;
+		case 'z':
+			test = zeroes_test;
 			break;
 #if HAVE_GNUTLS
 		case 'C':
