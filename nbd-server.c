@@ -1743,7 +1743,15 @@ int expflush(CLIENT *client) {
 	}
 
 	if (client->server->flags & F_WAIT) {
-		return fsync(client->difffile);
+		bool waiting;
+
+		/* Once the file has appeared, writes go to the export, and the
+		 * contents of the diff file have been copied there. */
+		pthread_rwlock_rdlock(&client->export_lock);
+		waiting = (client->export == NULL);
+		pthread_rwlock_unlock(&client->export_lock);
+		if (waiting)
+			return fsync(client->difffile);
 	}
 
 	if (client->server->flags & F_TREEFILES ) {

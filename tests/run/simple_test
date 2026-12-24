@@ -432,6 +432,32 @@ EOF
 		./nbd-tester-client -N sync -w -F localhost
 		retval=$?
 	;;
+	*/waitfileflush)
+		# Test that a flush syncs the export, rather than the diff file,
+		# once the server has switched to it
+		if [ "$(uname -s)" != "Linux" ]
+		then
+			exit 77
+		fi
+		cat >${conffile} <<EOF
+[generic]
+[export1]
+	exportname = $tmpnam
+	filesize = 4194304
+	waitfile = true
+	flush = true
+	fua = true
+EOF
+		# With -d, there is only one process to send the signal to
+		MOCK_SYNC_FAIL=$($REALPATH $tmpnam) \
+		LD_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD }$(pwd)/libsync_mock.so" \
+		../../nbd-server -d -C ${conffile} -p ${pidfile} &
+		PID=$!
+		sleep $DELAY
+		kill -USR1 $PID
+		./nbd-tester-client -N export1 -s -f localhost
+		retval=$?
+	;;
 	*/connstatus)
                 export LD_PRELOAD="$(pwd)/libnl_mock.so"
 		retval=0
