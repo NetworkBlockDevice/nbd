@@ -11,7 +11,8 @@ endif
 TESTS = cfg1 cfgmulti cfgnew cfgsize write flush integrity dirconfig list inetd \
 	rowrite tree rotree unix integrityhuge handshake tls tlswrongcert tlshuge \
 	connstatus nlconnect persist writezeroes syncerror waitfileflush \
-	cowoffsets waitfileoffsets cowlastpage waitfilelastpage discardunsent
+	cowoffsets waitfileoffsets cowlastpage waitfilelastpage discardunsent \
+	tlsdiscard
 XFAIL_TESTS=@RUN_XFAIL@
 check_PROGRAMS = nbd-tester-client
 nbd_tester_client_SOURCES = nbd-tester-client.c
@@ -57,6 +58,7 @@ waitfileoffsets:
 cowlastpage:
 waitfilelastpage:
 discardunsent: libnl_mock.so
+tlsdiscard:
 
 libnl_mock.so: libnl_mock.c
 	$(CC) -fPIC -shared -o $@ $< -ldl @LIBNL3_CFLAGS@ @LIBNL3_LIBS@

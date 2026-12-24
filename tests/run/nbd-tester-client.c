@@ -33,6 +33,7 @@
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <syslog.h>
 #include <unistd.h>
 #include "config.h"
@@ -1142,6 +1143,146 @@ err:
 	return retval;
 }
 
+/* Returns whether there still is a TCP connection from the given local port,
+ * other than one in the TIME_WAIT state. */
+static bool have_connection(unsigned int port)
+{
+	static const char *files[] = { "/proc/net/tcp", "/proc/net/tcp6" };
+	unsigned int local, state;
+	char line[512];
+	bool found = false;
+	size_t i;
+
+	for (i = 0; i < G_N_ELEMENTS(files); i++) {
+		FILE *f = fopen(files[i], "r");
+
+		if (!f)
+			continue;
+		while (fgets(line, sizeof(line), f)) {
+			if (sscanf(line, " %*d: %*[0-9A-F]:%x %*[0-9A-F]:%*x %x",
+				   &local, &state) == 2 && local == port && state != 6)
+				found = true;
+		}
+		fclose(f);
+	}
+	return found;
+}
+
+/* Returns the local port of a TCP socket, or 0 on failure */
+static unsigned int local_port(int sock)
+{
+	struct sockaddr_storage addr = { 0 };
+	socklen_t addrlen = sizeof(addr);
+
+	if (getsockname(sock, (struct sockaddr *)&addr, &addrlen) < 0)
+		return 0;
+	if (addr.ss_family == AF_INET)
+		return ntohs(((struct sockaddr_in *)&addr)->sin_port);
+	if (addr.ss_family == AF_INET6)
+		return ntohs(((struct sockaddr_in6 *)&addr)->sin6_port);
+	return 0;
+}
+
+/* Send a write request with as much data as possible to a server that has been
+ * stopped, until all buffers are full */
+static int fill_connection(int sock)
+{
+	static char buf[65536];
+	const size_t len = 1 << 30;
+	struct nbd_request req;
+	struct pollfd pfd = { .fd = sock, .events = POLLOUT };
+	size_t sent = 0;
+	int retval = 0;
+
+	/* The data never gets processed, so one huge write will do */
+	req.magic = htonl(NBD_REQUEST_MAGIC);
+	req.type = htonl(NBD_CMD_WRITE);
+	req.cookie = 0;
+	req.from = 0;
+	req.len = htonl(len);
+	WRITE_ALL_ERR_RT(sock, &req, sizeof(req), err, -1,
+			 "Could not write request: %s", strerror(errno));
+	fcntl(sock, F_SETFL, fcntl(sock, F_GETFL) | O_NONBLOCK);
+	while (poll(&pfd, 1, 1000) > 0) {
+		ssize_t ret = write(sock, buf, sizeof(buf));
+
+		if (ret < 0 && errno != EAGAIN) {
+			snprintf(errstr, errstr_len, "Could not write data: %s",
+				 strerror(errno));
+			return -1;
+		}
+		if (ret > 0)
+			sent += ret;
+		if (sent > len - sizeof(buf)) {
+			snprintf(errstr, errstr_len, "Connection does not get stuck");
+			return -1;
+		}
+	}
+	g_message("Connection is stuck after %zu bytes", sent);
+err:
+	return retval;
+}
+
+/* Check that nothing tries to send data from the given port any more */
+static int check_discarded(unsigned int port)
+{
+	int i;
+
+	/* The process that handles TLS is our only child */
+	for (i = 0; i < 50 && waitpid(-1, NULL, WNOHANG) == 0; i++)
+		usleep(100000);
+	if (i == 50) {
+		snprintf(errstr, errstr_len, "TLS process still tries to send data");
+		return -1;
+	}
+	if (have_connection(port)) {
+		snprintf(errstr, errstr_len, "Kernel still tries to send data");
+		return -1;
+	}
+	return 0;
+}
+
+/* Test that data which could not be sent yet is discarded if a TLS connection is
+ * closed. To get there, stop the server and send data until all buffers are
+ * full. */
+int tlsdiscard_test(char *name, int sock, char close_sock, int testflags)
+{
+	unsigned int port = local_port(sock);
+	int serverflags = 0;
+	int retval;
+
+	if (!port) {
+		snprintf(errstr, errstr_len, "Could not get the local port");
+		return -1;
+	}
+	if ((sock =
+		 setup_connection_common(sock, name,
+				  CONNECTION_TYPE_FULL,
+				  &serverflags, testflags)) < 0) {
+		g_warning("Could not open socket: %s", errstr);
+		return -1;
+	}
+	if (kill(server_pid, SIGSTOP) < 0) {
+		snprintf(errstr, errstr_len, "Could not stop server: %s",
+			 strerror(errno));
+		return -1;
+	}
+
+	if ((retval = fill_connection(sock)) < 0)
+		goto err;
+
+	/* This is what the kernel does if it gives up on a connection */
+	shutdown(sock, SHUT_RDWR);
+	close(sock);
+
+	if ((retval = check_discarded(port)) < 0)
+		goto err;
+	g_message("TLS discard test completed. No errors encountered.");
+err:
+	kill(server_pid, SIGCONT);
+	return retval;
+}
+
 int handshake_test(char *name, int sock, char close_sock, int testflags)
 {
 	int retval = -1;
@@ -2119,7 +2260,7 @@ int main(int argc, char **argv)
 		exit(EXIT_FAILURE);
 	}
 	logging(MY_NAME);
-	while ((c = getopt(argc, argv, "FN:t:owfilu:hzsbW:pC:K:A:H:I")) >= 0) {
+	while ((c = getopt(argc, argv, "FN:t:owfilu:hzsbW:pdC:K:A:H:I")) >= 0) {
 		switch (c) {
 		case 1:
 			handle_nonopt(optarg, &hostname, &p);
@@ -2161,6 +2302,9 @@ int main(int argc, char **argv)
 			break;
 		case 'h':
 			test = handshake_test;
+			break;
+		case 'd':
+			test = tlsdiscard_test;
 			break;
 		case 'p':
 			test = lastpage_test;
