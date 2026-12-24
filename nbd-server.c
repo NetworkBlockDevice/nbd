@@ -193,6 +193,7 @@ int dontfork = 0;
 // also accepts F_FORCEDTLS (which is 16384)
 GHashTable *children;
 char pidfname[256]; /**< name of our PID file */
+static char *unixsockname; /**< name of the unix domain socket we listen on */
 char default_authname[] = SYSCONFDIR "/nbd-server/allow"; /**< default name of allow file */
 
 #define NEG_INIT	(1 << 0)
@@ -3439,6 +3440,8 @@ void serveloop(GArray* servers, struct generic_conf *genconf) {
 
 			g_hash_table_foreach(children, killchild, NULL);
 			unlink(pidfname);
+			if(unixsockname)
+				unlink(unixsockname);
 
 			exit(EXIT_SUCCESS);
 		}
@@ -3564,6 +3567,30 @@ int dosockopts(const int socket, GError **const gerror) {
 	return 0;
 }
 
+/**
+ * Remove a unix domain socket which was left behind by a server that did not
+ * exit cleanly. Does nothing if it is still in use, or not a socket.
+ *
+ * @param sa the address of the socket
+ **/
+static void remove_stale_unix(const struct sockaddr_un *sa) {
+	struct stat st;
+	int sock;
+
+	if(lstat(sa->sun_path, &st) < 0 || !S_ISSOCK(st.st_mode))
+		return;
+	if((sock = socket(AF_UNIX, SOCK_STREAM, 0)) < 0)
+		return;
+	/* Don't wait if there is a server, but it is busy */
+	if(fcntl(sock, F_SETFL, O_NONBLOCK) == 0
+	   && connect(sock, (const struct sockaddr*)sa, sizeof(*sa)) < 0
+	   && errno == ECONNREFUSED) {
+		msg(LOG_INFO, "Removing stale unix socket %s", sa->sun_path);
+		unlink(sa->sun_path);
+	}
+	close(sock);
+}
+
 int open_unix(const gchar *const sockname, GError **const gerror) {
 	struct sockaddr_un sa;
 	int sock=-1;
@@ -3581,6 +3608,7 @@ int open_unix(const gchar *const sockname, GError **const gerror) {
 				strerror(errno));
 		goto out;
 	}
+	remove_stale_unix(&sa);
 	if(bind(sock, (struct sockaddr*)&sa, sizeof(struct sockaddr_un))<0) {
 		g_set_error(gerror, NBDS_ERR, NBDS_ERR_BIND,
 				"failed to open a unix socket: "
@@ -3596,6 +3624,7 @@ int open_unix(const gchar *const sockname, GError **const gerror) {
 		goto out;
 	}
 	retval=0;
+	unixsockname = g_strdup(sa.sun_path);
 	g_array_append_val(modernsocks, sock);
 out:
 	if(retval<0 && sock >= 0) {

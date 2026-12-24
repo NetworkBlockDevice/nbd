@@ -539,6 +539,61 @@ EOF
 
 		set -e
 		;;
+	*/unixcleanup)
+		# Test that the unix socket is removed on exit, and that one which
+		# was left behind doesn't prevent the server from starting
+		sock="${tmpdir}/unix.sock"
+		cat >"${conffile}" <<EOF
+[generic]
+	unixsock = $sock
+[export1]
+	exportname = ${tmpnam}
+EOF
+		start_server() {
+			../../nbd-server -C "${conffile}" -p "${pidfile}"
+			sleep "$DELAY"
+		}
+		can_connect() {
+			./nbd-tester-client -N export1 -u "$sock"
+		}
+		fail() {
+			echo "E: $1"
+			exit 1
+		}
+
+		start_server
+		can_connect || fail "can't connect"
+		kill "$(cat "${pidfile}")"
+		sleep "$DELAY"
+		[ ! -e "$sock" ] || fail "socket was not removed on exit"
+
+		start_server
+		kill -9 "$(cat "${pidfile}")"
+		sleep "$DELAY"
+		[ -S "$sock" ] || fail "socket is gone, can't test replacing it"
+		start_server
+		can_connect || fail "can't connect after replacing the socket"
+
+		# The socket is in use now, so this must not replace it
+		if timeout 5 ../../nbd-server -d -C "${conffile}" -p "${pidfile}.2"; then
+			fail "second server did not fail"
+		elif [ $? -eq 124 ]; then
+			fail "second server is running"
+		fi
+		can_connect || fail "can't connect after starting a second server"
+		kill "$(cat "${pidfile}")"
+		sleep "$DELAY"
+
+		# This is not a socket, so it must not be removed
+		echo data >"$sock"
+		if timeout 5 ../../nbd-server -d -C "${conffile}" -p "${pidfile}.2"; then
+			fail "server did not fail if the socket is a file"
+		elif [ $? -eq 124 ]; then
+			fail "server is running even though the socket is a file"
+		fi
+		[ "$(cat "$sock")" = data ] || fail "file was removed"
+		retval=0
+		;;
 	*)
 		echo "E: unknown test $1"
 		exit 1
