@@ -1043,6 +1043,105 @@ err:
 	return retval;
 }
 
+static int lastpage_check(int sock, uint64_t from, const char *expected,
+			  uint32_t len, const char *when)
+{
+	char buf[4096];
+	int retval = do_request(sock, NBD_CMD_READ, from, buf, len);
+
+	if (!retval && memcmp(buf, expected, len)) {
+		snprintf(errstr, errstr_len, "Wrong data at offset %llu %s",
+			 (unsigned long long)from, when);
+		retval = -1;
+	}
+	return retval;
+}
+
+/* Check reading and partially writing the last page, which has not been written
+ * to yet */
+static int lastpage_partial(int sock, uint64_t last)
+{
+	char tail[512];
+	int retval;
+
+	memset(tail, 'Z', sizeof(tail));
+	if ((retval = lastpage_check(sock, last, tail, sizeof(tail),
+				     "before writing")) < 0)
+		return retval;
+	/* The remainder comes from the original */
+	memset(tail + 100, 'P', 100);
+	if ((retval = do_request(sock, NBD_CMD_WRITE, last + 100,
+				 tail + 100, 100)) < 0)
+		return retval;
+	return lastpage_check(sock, last, tail, sizeof(tail),
+			      "after a partial write");
+}
+
+/* Check both the last and the first page */
+static int lastpage_check_both(int sock, uint64_t last, char *tail,
+			       size_t taillen, char *first, size_t firstlen,
+			       const char *when)
+{
+	int retval = lastpage_check(sock, last, tail, taillen, when);
+
+	if (retval < 0)
+		return retval;
+	return lastpage_check(sock, 0, first, firstlen, when);
+}
+
+/* Test an export with a diff file whose size is not a multiple of the page size
+ * of that file. The export must be two pages and 512 bytes, filled with 'Z'. If
+ * the PID of a server with a waitfile export is given, then tell it to switch
+ * to the real file, and check that as well. */
+int lastpage_test(char *name, int sock, char close_sock, int testflags)
+{
+	const uint64_t last = 2 * 4096;
+	char first[4096], tail[512];
+	int serverflags = 0;
+	int retval = 0;
+
+	if ((sock =
+		 setup_connection_common(sock, name,
+				  CONNECTION_TYPE_FULL,
+				  &serverflags, testflags)) < 0) {
+		g_warning("Could not open socket: %s", errstr);
+		return -1;
+	}
+	if (size != last + sizeof(tail)) {
+		snprintf(errstr, errstr_len, "Export has the wrong size");
+		retval = -1;
+		goto err;
+	}
+
+	if (!server_pid && (retval = lastpage_partial(sock, last)) < 0)
+		goto err;
+
+	memset(first, 'A', sizeof(first));
+	memset(tail, 'B', sizeof(tail));
+	if ((retval = do_request(sock, NBD_CMD_WRITE, last, tail, sizeof(tail))) < 0)
+		goto err;
+	if ((retval = do_request(sock, NBD_CMD_WRITE, 0, first, sizeof(first))) < 0)
+		goto err;
+	if ((retval = lastpage_check_both(sock, last, tail, sizeof(tail),
+					  first, sizeof(first),
+					  "after writing")) < 0)
+		goto err;
+
+	if (server_pid) {
+		if ((retval = switch_to_real_file(sock, 4096)) < 0)
+			goto err;
+		if ((retval = lastpage_check_both(sock, last, tail, sizeof(tail),
+						  first, sizeof(first),
+						  "after switching to the real file")) < 0)
+			goto err;
+	}
+	g_message("Last page test completed. No errors encountered.");
+err:
+	if (close_sock)
+		close_connection(sock, CONNECTION_CLOSE_PROPERLY);
+	return retval;
+}
+
 int handshake_test(char *name, int sock, char close_sock, int testflags)
 {
 	int retval = -1;
@@ -2020,7 +2119,7 @@ int main(int argc, char **argv)
 		exit(EXIT_FAILURE);
 	}
 	logging(MY_NAME);
-	while ((c = getopt(argc, argv, "FN:t:owfilu:hzsbW:C:K:A:H:I")) >= 0) {
+	while ((c = getopt(argc, argv, "FN:t:owfilu:hzsbW:pC:K:A:H:I")) >= 0) {
 		switch (c) {
 		case 1:
 			handle_nonopt(optarg, &hostname, &p);
@@ -2062,6 +2161,9 @@ int main(int argc, char **argv)
 			break;
 		case 'h':
 			test = handshake_test;
+			break;
+		case 'p':
+			test = lastpage_test;
 			break;
 		case 'b':
 			test = offsets_test;

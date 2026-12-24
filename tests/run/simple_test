@@ -493,6 +493,44 @@ EOF
 		./nbd-tester-client -N export1 -b -W $PID localhost
 		retval=$?
 	;;
+	*/cowlastpage)
+		# Test copy-on-write if the size of the export is not a multiple
+		# of the page size of the diff file
+		head -c 8704 /dev/zero | tr '\0' Z >$tmpnam
+		cat >${conffile} <<EOF
+[generic]
+[export1]
+	exportname = $tmpnam
+	copyonwrite = true
+EOF
+		../../nbd-server -C ${conffile} -p ${pidfile} &
+		PID=$!
+		sleep $DELAY
+		./nbd-tester-client -N export1 -p localhost
+		retval=$?
+	;;
+	*/waitfilelastpage)
+		# The same for waitfile
+		head -c 8704 /dev/zero | tr '\0' Z >$tmpnam
+		cat >${conffile} <<EOF
+[generic]
+[export1]
+	exportname = $tmpnam
+	filesize = 8704
+	waitfile = true
+EOF
+		# With -d, there is only one process to send the signal to
+		../../nbd-server -d -C ${conffile} -p ${pidfile} &
+		PID=$!
+		sleep $DELAY
+		./nbd-tester-client -N export1 -p -W $PID localhost
+		retval=$?
+		if [ "$(wc -c <"$tmpnam")" -ne 8704 ]
+		then
+			echo "E: the size of the export has changed"
+			retval=1
+		fi
+	;;
 	*/connstatus)
                 export LD_PRELOAD="$(pwd)/libnl_mock.so"
 		retval=0
