@@ -194,6 +194,21 @@ EOF
 		./nbd-tester-client -N export1 -w -f localhost
 		retval=$?
 	;;
+	*/writezeroes)
+		# Test zeroing a range of more than 64MiB
+		cat >${conffile} <<EOF
+[generic]
+[export1]
+	exportname = $tmpnam
+	filesize = 136314880
+	temporary = true
+EOF
+		../../nbd-server -C ${conffile} -p ${pidfile} &
+		PID=$!
+		sleep $DELAY
+		./nbd-tester-client -N export1 -z localhost
+		retval=$?
+	;;
 	*/dirconfig)
 		# config.d-style configuration
 		cat >${conffile} <<EOF
@@ -366,6 +381,27 @@ EOF
 		./nbd-tester-client -N export1 -i -t "${mydir}/integrityhuge-test.tr" -C "${certdir}/client-cert.pem" -K "${certdir}/client-key.pem" -A "${certdir}/ca-cert.pem" -H localhost 127.0.0.1
 		retval=$?
 	;;
+	*/tlsdiscard)
+		# Test that unsent data is discarded if a TLS connection is closed
+		if [ "$(uname -s)" != "Linux" ]
+		then
+			exit 77
+		fi
+		cat >${conffile} <<EOF
+[generic]
+	certfile = $certdir/server-cert.pem
+	keyfile = $certdir/server-key.pem
+	cacertfile = $certdir/ca-cert.pem
+[export1]
+	exportname = $tmpnam
+EOF
+		# With -d, there is only one process to stop
+		../../nbd-server -d -C ${conffile} -p ${pidfile} &
+		PID=$!
+		sleep $DELAY
+		./nbd-tester-client -N export1 -d -W $PID -C "${certdir}/client-cert.pem" -K "${certdir}/client-key.pem" -A "${certdir}/ca-cert.pem" localhost
+		retval=$?
+	;;
 	*/tlswrongcert)
 		cat >${conffile} <<EOF
 [generic]
@@ -385,6 +421,136 @@ EOF
 		sleep $DELAY
 		./nbd-tester-client -N export1 -t "${mydir}/integrity-test.tr" -C "${certdir}/selfsigned-cert.pem" -K "${certdir}/selfsigned-key.pem" -F localhost
 		retval=$?
+	;;
+	*/syncerror)
+		# Test that a failure to sync a write is reported to the client
+		if [ "$(uname -s)" != "Linux" ]
+		then
+			exit 77
+		fi
+		cat >${conffile} <<EOF
+[generic]
+[fua]
+	exportname = $tmpnam
+	flush = true
+	fua = true
+[splice]
+	exportname = $tmpnam
+	flush = true
+	fua = true
+	splice = true
+[sync]
+	exportname = $tmpnam
+	sync = true
+EOF
+		MOCK_SYNC_FAIL=$($REALPATH $tmpnam) \
+		LD_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD }$(pwd)/libsync_mock.so" \
+		../../nbd-server -C ${conffile} -p ${pidfile} &
+		PID=$!
+		sleep $DELAY
+		./nbd-tester-client -N fua -s -w -f localhost
+		./nbd-tester-client -N splice -s -w -f localhost
+		./nbd-tester-client -N sync -w -F localhost
+		retval=$?
+	;;
+	*/waitfileflush)
+		# Test that a flush syncs the export, rather than the diff file,
+		# once the server has switched to it
+		if [ "$(uname -s)" != "Linux" ]
+		then
+			exit 77
+		fi
+		cat >${conffile} <<EOF
+[generic]
+[export1]
+	exportname = $tmpnam
+	filesize = 4194304
+	waitfile = true
+	flush = true
+	fua = true
+EOF
+		# With -d, there is only one process to send the signal to
+		MOCK_SYNC_FAIL=$($REALPATH $tmpnam) \
+		LD_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD }$(pwd)/libsync_mock.so" \
+		../../nbd-server -d -C ${conffile} -p ${pidfile} &
+		PID=$!
+		sleep $DELAY
+		kill -USR1 $PID
+		./nbd-tester-client -N export1 -s -f localhost
+		retval=$?
+	;;
+	*/cowoffsets)
+		# Test copy-on-write with offsets in the diff file above 4GiB. All
+		# files are sparse.
+		dd if=/dev/zero of=$tmpnam bs=1 count=0 seek=8589934592 2>/dev/null
+		cat >${conffile} <<EOF
+[generic]
+[export1]
+	exportname = $tmpnam
+	copyonwrite = true
+	sparse_cow = true
+EOF
+		../../nbd-server -C ${conffile} -p ${pidfile} &
+		PID=$!
+		sleep $DELAY
+		./nbd-tester-client -N export1 -b localhost
+		retval=$?
+	;;
+	*/waitfileoffsets)
+		# Test that waitfile copies the diff file to the right offsets
+		# in an export of more than 4GiB. All files are sparse.
+		dd if=/dev/zero of=$tmpnam bs=1 count=0 seek=8589934592 2>/dev/null
+		cat >${conffile} <<EOF
+[generic]
+[export1]
+	exportname = $tmpnam
+	filesize = 8589934592
+	waitfile = true
+EOF
+		# With -d, there is only one process to send the signal to
+		../../nbd-server -d -C ${conffile} -p ${pidfile} &
+		PID=$!
+		sleep $DELAY
+		./nbd-tester-client -N export1 -b -W $PID localhost
+		retval=$?
+	;;
+	*/cowlastpage)
+		# Test copy-on-write if the size of the export is not a multiple
+		# of the page size of the diff file
+		head -c 8704 /dev/zero | tr '\0' Z >$tmpnam
+		cat >${conffile} <<EOF
+[generic]
+[export1]
+	exportname = $tmpnam
+	copyonwrite = true
+EOF
+		../../nbd-server -C ${conffile} -p ${pidfile} &
+		PID=$!
+		sleep $DELAY
+		./nbd-tester-client -N export1 -p localhost
+		retval=$?
+	;;
+	*/waitfilelastpage)
+		# The same for waitfile
+		head -c 8704 /dev/zero | tr '\0' Z >$tmpnam
+		cat >${conffile} <<EOF
+[generic]
+[export1]
+	exportname = $tmpnam
+	filesize = 8704
+	waitfile = true
+EOF
+		# With -d, there is only one process to send the signal to
+		../../nbd-server -d -C ${conffile} -p ${pidfile} &
+		PID=$!
+		sleep $DELAY
+		./nbd-tester-client -N export1 -p -W $PID localhost
+		retval=$?
+		if [ "$(wc -c <"$tmpnam")" -ne 8704 ]
+		then
+			echo "E: the size of the export has changed"
+			retval=1
+		fi
 	;;
 	*/connstatus)
                 export LD_PRELOAD="$(pwd)/libnl_mock.so"
@@ -538,6 +704,86 @@ EOF
 		fi
 
 		set -e
+		;;
+	*/discardunsent)
+		# Test that data which is still queued on a dead connection is
+		# discarded, so that it can't overwrite newer data later on.
+		# That requires the client to set SO_LINGER on the sockets it
+		# passes to the kernel, and to close them afterwards.
+		cat > ${conffile} <<EOF
+[generic]
+[export]
+	exportname = $tmpnam
+EOF
+		../../nbd-server -C ${conffile} -p ${pidfile} &
+		PID=$!
+		sleep $DELAY
+
+		LD_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD }$(pwd)/libnl_mock.so"
+		export LD_PRELOAD
+		# The ioctl interface needs something it can open
+		touch ${tmpdir}/nbd0
+
+		retval=0
+		set +e
+
+		# In both cases, the connection is lost once, so that the client
+		# passes two sockets to the kernel.
+		for mode in netlink nonetlink; do
+			log=${tmpdir}/sockets.$mode
+			if [ $mode = netlink ]; then
+				opts="/dev/nbd0"
+			else
+				opts="${tmpdir}/nbd0 -nonetlink"
+			fi
+			MOCK_SOCKET_LOG=$log MOCK_PERSIST_TRIGGER=1 MOCK_PERSIST_INDEX=0 \
+			timeout 4s ../../nbd-client -N export 127.0.0.1 $opts -persist >${tmpdir}/client.out 2>&1
+			sleep $DELAY
+			if [ "$(grep -c "OK: socket discards" $log)" -eq 2 ] &&
+			   [ "$(grep -c "OK: client closed" $log)" -eq 2 ] &&
+			   ! grep -q FAIL $log
+			then
+				echo "✓ unsent data is discarded with $mode"
+			else
+				echo "✗ unsent data is not discarded with $mode"
+				cat $log ${tmpdir}/client.out
+				retval=1
+			fi
+		done
+
+		set -e
+		;;
+	*/persistnonetlink)
+		# Test that -persist with -nonetlink reconnects if the connection
+		# is lost, but not if the user disconnected the device
+		cat > ${conffile} <<EOF
+[generic]
+[export]
+	exportname = $tmpnam
+EOF
+		../../nbd-server -C ${conffile} -p ${pidfile} &
+		PID=$!
+		sleep $DELAY
+
+		# The client needs something it can open. This must not have the
+		# name of a real device, as it would look that up in /sys.
+		touch ${tmpdir}/nbd-mock
+		MOCK_IOCTL_LOG=${tmpdir}/ioctl.log \
+		LD_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD }$(pwd)/libioctl_mock.so" \
+		../../nbd-client -N export 127.0.0.1 ${tmpdir}/nbd-mock -nonetlink -persist
+		sleep 4
+		cat >${tmpdir}/expected.log <<EOF
+connected
+connection lost
+connected
+disconnected by user
+EOF
+		if diff ${tmpdir}/expected.log ${tmpdir}/ioctl.log; then
+			retval=0
+		else
+			echo "E: client did not behave as expected"
+			retval=1
+		fi
 		;;
 	*)
 		echo "E: unknown test $1"

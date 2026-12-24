@@ -27,6 +27,7 @@ OTHER DEALINGS IN THE SOFTWARE.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <string.h>
 #include <stdint.h>
@@ -363,6 +364,22 @@ tlssession_init ()
 }
 
 
+/* Whether the other end has closed the connection, even if there is still data
+ * that we have not read */
+static int
+hungup (int fd)
+{
+  struct pollfd pfd = {.fd = fd,.events = 0 };
+
+  return poll (&pfd, 1, 0) > 0 && (pfd.revents & (POLLHUP | POLLERR));
+}
+
+/* Forward data between the two sockets until either one is closed.
+ *
+ * If the plain text end is closed, then any data that was not sent yet is
+ * discarded, rather than sent in the background. Otherwise, the server could
+ * receive it after the client has reconnected and sent newer data, which it
+ * would then overwrite. */
 int
 tlssession_mainloop (int cryptfd, int plainfd, tlssession_t * s)
 {
@@ -373,6 +390,7 @@ tlssession_mainloop (int cryptfd, int plainfd, tlssession_t * s)
   int plainEOF = FALSE;
   int cryptEOF = FALSE;
   int ret;
+  struct linger linger = {.l_onoff = 1,.l_linger = 0 };
 
   buffer_t *plainToCrypt = bufNew (BUF_SIZE, BUF_HWM);
   buffer_t *cryptToPlain = bufNew (BUF_SIZE, BUF_HWM);
@@ -430,21 +448,23 @@ tlssession_mainloop (int cryptfd, int plainfd, tlssession_t * s)
       if (buffered)
 	wait = FALSE;		/* do not wait for select to return if we have buffered data */
 
+      /* If the buffer is full because the crypt end is stuck, then we do
+       * not read from the plain text end, and would not notice EOF */
+      int full = bufIsOverHWM (plainToCrypt);
+      if (full && hungup (plainfd))
+	plainEOF = TRUE;
+
       if (plainEOF)
 	{
-	  /* plain text end has closed, but me may still have
-	   * data yet to write to the crypt end */
-	  if (bufIsEmpty (plainToCrypt) && !tls_wr_interrupted)
-	    {
-	      cryptEOF = TRUE;
-	      break;
-	    }
+	  /* plain text end has closed, so nobody is interested any more in
+	   * what we did not write to the crypt end yet */
+	  break;
 	}
       else
 	{
 	  if (!bufIsEmpty (cryptToPlain))
 	    FD_SET (plainfd, &writefds);
-	  if (!bufIsOverHWM (plainToCrypt))
+	  if (!full)
 	    FD_SET (plainfd, &readfds);
 	}
 
@@ -469,8 +489,9 @@ tlssession_mainloop (int cryptfd, int plainfd, tlssession_t * s)
       /* Repeat select whilst EINTR happens */
       do
 	{
-	  timeout.tv_sec = wait ? 1 : 0;
-	  timeout.tv_usec = 0;
+	  /* check often for a hangup while the buffer is full */
+	  timeout.tv_sec = (wait && !full) ? 1 : 0;
+	  timeout.tv_usec = (wait && full) ? 100000 : 0;
 	  result = select (maxfd, &readfds, &writefds, NULL, &timeout);
 
 	  selecterrno = errno;
@@ -635,7 +656,12 @@ error:
   ret = -1;
 
 freereturn:
-  gnutls_bye (s->session, GNUTLS_SHUT_RDWR);
+  /* a partial record can't be followed by anything else */
+  if (!tls_wr_interrupted)
+    gnutls_bye (s->session, GNUTLS_SHUT_RDWR);
+  /* discard what the kernel did not send yet when the socket is closed */
+  if (setsockopt (cryptfd, SOL_SOCKET, SO_LINGER, &linger, sizeof (linger)) < 0)
+    errout (s, "Could not set SO_LINGER: %m\n");
   shutdown (plainfd, SHUT_RDWR);
   bufFree (plainToCrypt);
   bufFree (cryptToPlain);

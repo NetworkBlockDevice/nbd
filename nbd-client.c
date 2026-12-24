@@ -938,6 +938,21 @@ void negotiate(int *sockp, uint16_t *flags, uint32_t needed_flags, uint32_t clie
 	free(rep);
 }
 
+/* When the kernel gives up on a connection, writes that are still queued on
+ * that socket would by default be retransmitted for minutes after the last
+ * reference is closed. As the kernel resends those writes over the new
+ * connection, the server could then receive the old ones after newer writes to
+ * the same blocks, and overwrite them with stale data. Discard them instead.
+ *
+ * This only takes effect once all references to the socket are gone, so don't
+ * hold on to it after passing it to the kernel. */
+static void discard_on_close(int sock) {
+	struct linger l = { .l_onoff = 1, .l_linger = 0 };
+
+	if (setsockopt(sock, SOL_SOCKET, SO_LINGER, &l, sizeof l) < 0)
+		err("Could not set SO_LINGER: %m");
+}
+
 #if HAVE_NETLINK
 #include <sys/select.h>
 
@@ -1104,7 +1119,7 @@ static void cleanup_persist_connection(persist_connection_t *persist_conn) {
 }
 
 /* Main persist mode loop */
-static int persist_mode_main(int device_index, int *initial_sockfds, uint16_t connection_flags) {
+static int persist_mode_main(int device_index, uint16_t connection_flags) {
 	struct nl_sock *mcast_socket = NULL;
 	persist_connection_t persist_conn;
 	int driver_id;
@@ -1200,9 +1215,16 @@ static int persist_mode_main(int device_index, int *initial_sockfds, uint16_t co
 					err("Cannot allocate socket fd array");
 				}
 
-				if(reconnect_with_backoff(&persist_conn, new_sockfds) == 0
-						&& netlink_reconfigure(device_index, new_sockfds) == 0) {
-					persist_conn.link_dead = 0;
+				if(reconnect_with_backoff(&persist_conn, new_sockfds) == 0) {
+					int i;
+
+					for (i = 0; i < cur_client->nconn; i++)
+						discard_on_close(new_sockfds[i]);
+					if (netlink_reconfigure(device_index, new_sockfds) == 0)
+						persist_conn.link_dead = 0;
+					/* The kernel has its own references */
+					for (i = 0; i < cur_client->nconn; i++)
+						close(new_sockfds[i]);
 				}
 				free(new_sockfds);
 			}
@@ -1298,13 +1320,16 @@ void set_timeout(int nbd, int timeout) {
 	}
 }
 
+/* Pass the socket to the kernel, which takes its own reference, and close it */
 void finish_sock(int sock, int nbd, int swap) {
+	discard_on_close(sock);
 	if (ioctl(nbd, NBD_SET_SOCK, sock) < 0) {
 		if (errno == EBUSY)
 			err("Kernel doesn't support multiple connections\n");
 		else
 			err("Ioctl NBD_SET_SOCK failed: %m\n");
 	}
+	close(sock);
 
 #ifndef __ANDROID__
 	if (swap)
@@ -1359,6 +1384,72 @@ void usage(char* errmsg, ...) {
 	fprintf(stderr, "blocksizes other than 1024 without patches\n");
 	fprintf(stderr, "Default value for port is 10809. Note that port must always be numeric\n");
 	fprintf(stderr, "Bug reports and general discussion should go to %s\n", PACKAGE_BUGREPORT);
+}
+
+/* With current kernels, NBD_DO_IT returns 0 both if the user disconnected the
+ * device and if the connection was lost. So that a client in persist mode knows
+ * whether it should reconnect, we send it this signal before disconnecting. The
+ * client keeps it blocked, and only checks whether it is pending. */
+#define DISCONNECT_SIGNAL SIGUSR1
+
+static bool disconnect_requested(void) {
+	sigset_t pending;
+
+	return sigpending(&pending) == 0 && sigismember(&pending, DISCONNECT_SIGNAL) == 1;
+}
+
+/* Returns whether the process is an nbd-client which blocks DISCONNECT_SIGNAL.
+ * If the device was set up through netlink, then the PID that the kernel gives
+ * us may belong to another process by now, which the signal could kill. */
+static bool expects_disconnect_signal(long pid) {
+	char path[64], line[256], self[32] = "", comm[32] = "";
+	unsigned long long blocked = 0;
+	FILE *f;
+
+	if ((f = fopen("/proc/self/comm", "r"))) {
+		if (!fgets(self, sizeof(self), f))
+			self[0] = '\0';
+		fclose(f);
+	}
+	snprintf(path, sizeof(path), "/proc/%ld/comm", pid);
+	if ((f = fopen(path, "r"))) {
+		if (!fgets(comm, sizeof(comm), f))
+			comm[0] = '\0';
+		fclose(f);
+	}
+	if (!self[0] || strcmp(self, comm))
+		return false;
+
+	snprintf(path, sizeof(path), "/proc/%ld/status", pid);
+	if (!(f = fopen(path, "r")))
+		return false;
+	while (fgets(line, sizeof(line), f)) {
+		if (sscanf(line, "SigBlk: %llx", &blocked) == 1)
+			break;
+	}
+	fclose(f);
+	return blocked & (1ULL << (DISCONNECT_SIGNAL - 1));
+}
+
+/* Tell the client that serves the device, if any, not to reconnect */
+static void announce_disconnect(const char *device) {
+	const char *name;
+	char path[256];
+	long pid = 0;
+	FILE *f;
+
+	if (!device)
+		return;
+	name = strrchr(device, '/');
+	snprintf(path, sizeof(path), "/sys/block/%s/pid", name ? name + 1 : device);
+	if (!(f = fopen(path, "r")))
+		return;
+	if (fscanf(f, "%ld", &pid) != 1)
+		pid = 0;
+	fclose(f);
+
+	if (pid > 1 && expects_disconnect_signal(pid))
+		kill(pid, DISCONNECT_SIGNAL);
 }
 
 void disconnect(char* device) {
@@ -1433,6 +1524,7 @@ int main(int argc, char *argv[]) {
 	}
 
 	if (parse_result.need_disconnect) {
+		announce_disconnect(cur_client->dev);
 		if (netlink)
 			netlink_disconnect(cur_client->dev);
 		else
@@ -1534,6 +1626,7 @@ int main(int argc, char *argv[]) {
 		if (cur_client->force_size64)
 			cur_client->size64 = cur_client->force_size64;
 		if (netlink) {
+			discard_on_close(sock);
 			sockfds[i] = sock;
 			continue;
 		}
@@ -1568,7 +1661,10 @@ int main(int argc, char *argv[]) {
 		
 		/* If persist mode is enabled, start the monitoring loop */
 		if (cur_client->persist) {
-			return persist_mode_main(index, sockfds, flags);
+			/* The kernel has its own references */
+			for (i = 0; i < cur_client->nconn; i++)
+				close(sockfds[i]);
+			return persist_mode_main(index, flags);
 		}
 		
 		return 0;
@@ -1585,6 +1681,11 @@ int main(int argc, char *argv[]) {
 	sa.sa_handler = SIG_IGN;
 	sigaction(SIGCHLD, &sa, NULL);
 #endif
+	/* See disconnect_requested() */
+	sigemptyset(&block);
+	sigaddset(&block, DISCONNECT_SIGNAL);
+	sigprocmask(SIG_BLOCK, &block, NULL);
+
 	/* For child to check its parent */
 	main_pid = getpid();
 	do {
@@ -1636,42 +1737,56 @@ int main(int argc, char *argv[]) {
 				/* The user probably did 'nbd-client -d' on us.
 				 * quit */
 				cur_client->persist = false;
-			} else {
-				if(cur_client->persist) {
-					uint64_t old_size = cur_client->size64;
-					uint16_t new_flags;
-
-					close(sock); close(nbd);
-					for (;;) {
-						fprintf(stderr, " Reconnecting\n");
-						if (cur_client->b_unix)
-							sock = openunix();
-						else
-							sock = opennet(NULL);
-						if (sock >= 0)
-							break;
-						sleep (1);
-					}
-					nbd = open(cur_client->dev, O_RDWR);
-					if (nbd < 0)
-						err("Cannot open NBD: %m");
-					negotiate(&sock, &new_flags, needed_flags, cflags, opts);
-					if (old_size != cur_client->size64) {
-						err("Size of the device changed. Bye");
-					}
-					setsizes(nbd, cur_client->size64, cur_client->bs,
-								new_flags);
-
-					set_timeout(nbd, cur_client->timeout);
-					finish_sock(sock,nbd,cur_client->swap);
-				}
 			}
 		} else {
-			/* We're on 2.4. It's not clearly defined what exactly
-			 * happened at this point. Probably best to quit, now
-			 */
 			fprintf(stderr, "Kernel call returned.\n");
+		}
+		if (disconnect_requested())
 			cur_client->persist = false;
+
+		if (cur_client->persist) {
+			uint64_t old_size = cur_client->size64;
+			uint16_t new_flags;
+			bool waiting = false;
+
+			close(nbd);
+
+			/* The kernel only lets us set up the device again once
+			 * nobody has it open any more, e.g. because it is
+			 * mounted. The pid file exists until then. */
+			while (!disconnect_requested() && check_conn(cur_client->dev, 0, 0) == 0) {
+				if (!waiting)
+					fprintf(stderr, "Device is still in use, waiting to reconnect\n");
+				waiting = true;
+				sleep(1);
+			}
+			while (!disconnect_requested()) {
+				/* Also wait before the first attempt, in case the
+				 * server closes each connection right away */
+				sleep(1);
+				fprintf(stderr, " Reconnecting\n");
+				if (cur_client->b_unix)
+					sock = openunix();
+				else
+					sock = opennet(NULL);
+				if (sock >= 0)
+					break;
+			}
+			if (disconnect_requested())
+				return 0;
+
+			nbd = open(cur_client->dev, O_RDWR);
+			if (nbd < 0)
+				err("Cannot open NBD: %m");
+			negotiate(&sock, &new_flags, needed_flags, cflags, opts);
+			if (old_size != cur_client->size64) {
+				err("Size of the device changed. Bye");
+			}
+			setsizes(nbd, cur_client->size64, cur_client->bs,
+						new_flags);
+
+			set_timeout(nbd, cur_client->timeout);
+			finish_sock(sock,nbd,cur_client->swap);
 		}
 	} while(cur_client->persist);
 	printf("sock, ");

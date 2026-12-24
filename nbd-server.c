@@ -183,7 +183,9 @@ int dontfork = 0;
  **/
 #define OFFT_MAX ~((off_t)1<<(sizeof(off_t)*8-1))
 #define BUFSIZE ((1024*1024)+sizeof(struct nbd_reply)) /**< Size of buffer that can hold requests */
-#define DIFFPAGESIZE 4096 /**< diff file uses those chunks */
+/** Size of the chunks that the diff file uses. This is an off_t, so that
+ * multiplying it by a page number doesn't overflow for large files. */
+#define DIFFPAGESIZE ((off_t)4096)
 
 /** Global flags: */
 #define F_OLDSTYLE 1	  /**< Allow oldstyle (port-based) exports */
@@ -1199,8 +1201,11 @@ ssize_t rawexpwrite(off_t a, const char *buf, size_t len, CLIENT *client, int fu
 	DEBUG("(WRITE to fd %d offset %llu len %u fua %d), ", fhandle, (long long unsigned)foffset, (unsigned int)len, fua);
 
 	retval = pwrite(fhandle, buf, len, foffset);
-	if(client->server->flags & F_SYNC) {
-		fsync(fhandle);
+	if(retval < 0) {
+		/* Nothing was written; don't let a sync change errno */
+	} else if(client->server->flags & F_SYNC) {
+		if(fsync(fhandle) < 0)
+			retval = -1;
 	} else if (fua) {
 
 	  /* This is where we would do the following
@@ -1238,12 +1243,15 @@ ssize_t rawexpwrite(off_t a, const char *buf, size_t len, CLIENT *client, int fu
 				SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE |
 				SYNC_FILE_RANGE_WAIT_AFTER);
 #else
-		fdatasync(fhandle);
+		if(fdatasync(fhandle) < 0)
+			retval = -1;
 #endif
 	}
 	/* close file pointer in case of treefiles */
 	if (client->server->flags & F_TREEFILES) {
+		int saved_errno = errno;
 		close(fhandle);
+		errno = saved_errno;
 	}
 	return retval;
 }
@@ -1498,13 +1506,21 @@ int rawexpsplice(int pipe, off_t a, size_t len, CLIENT *client, int dir,
 	} else {
 		retval = splice(pipe, NULL, fhandle, &foffset, len,
 				SPLICE_F_MOVE);
-		if (client->server->flags & F_SYNC)
-			fsync(fhandle);
-		else if (fua)
-			fdatasync(fhandle);
+		if (retval < 0) {
+			/* Nothing was written; don't let a sync change errno */
+		} else if (client->server->flags & F_SYNC) {
+			if (fsync(fhandle) < 0)
+				retval = -1;
+		} else if (fua) {
+			if (fdatasync(fhandle) < 0)
+				retval = -1;
+		}
 	}
-	if (client->server->flags & F_TREEFILES)
+	if (client->server->flags & F_TREEFILES) {
+		int saved_errno = errno;
 		close(fhandle);
+		errno = saved_errno;
+	}
 	return retval;
 }
 
@@ -1531,6 +1547,27 @@ int expsplice(int pipe, off_t a, size_t len, CLIENT *client, int dir, int fua)
 	return (ret < 0 || len != 0);
 }
 #endif /* HAVE_SPLICE */
+
+/**
+ * Get the number of pages in the diff file that are needed to cover the export.
+ * If the size of the export is not a multiple of the page size, then this
+ * includes the incomplete page at the end.
+ **/
+static off_t diff_page_count(const CLIENT *client) {
+	return (client->exportsize + DIFFPAGESIZE - 1) / DIFFPAGESIZE;
+}
+
+/**
+ * Get how many bytes of a page in the diff file are part of the export. This is
+ * the page size, except for an incomplete page at the end.
+ *
+ * @param pagestart The offset in the export where the page starts
+ **/
+static size_t diff_page_len(const CLIENT *client, off_t pagestart) {
+	uint64_t remaining = client->exportsize - pagestart;
+
+	return remaining < DIFFPAGESIZE ? remaining : DIFFPAGESIZE;
+}
 
 /**
  * Read an amount of bytes at a given offset from the right file. This
@@ -1642,13 +1679,17 @@ int expwrite(off_t a, char *buf, size_t len, CLIENT *client, int fua) {
 			DEBUG("Page %llu is not here, we put it at %lu\n",
 			       (unsigned long long)mapcnt,
 			       (unsigned long)(client->difmap[mapcnt]));
-			if ((offset != 0) || (wrlen != DIFFPAGESIZE)){
+			size_t pagelen = diff_page_len(client, pagestart);
+
+			/* Also clears what is beyond the end of the export */
+			memset(pagebuf, 0, sizeof(pagebuf));
+			if ((offset != 0) || (wrlen != pagelen)){
 				if ((client->server->flags & F_WAIT) && (client->export == NULL)){
 					DEBUG("error: we can write only whole page while waiting for file\n");
 					goto fail;
 				}
-				rdlen=DIFFPAGESIZE;
-				int ret;
+				rdlen=pagelen;
+				int ret = 0;
 				char *ptr = pagebuf;
 				while(rdlen > 0 && (ret = rawexpread(pagestart, ptr, rdlen, client)) > 0) {
 					pagestart += ret;
@@ -1666,12 +1707,14 @@ int expwrite(off_t a, char *buf, size_t len, CLIENT *client, int fua) {
 		len-=wrlen ; a+=wrlen ; buf+=wrlen ;
 	}
 	if (client->server->flags & F_SYNC) {
-		fsync(client->difffile);
+		if (fsync(client->difffile) < 0)
+			return -1;
 	} else if (fua) {
 		/* open question: would it be cheaper to do multiple sync_file_ranges?
 		   as we iterate through the above?
 		 */
-		fdatasync(client->difffile);
+		if (fdatasync(client->difffile) < 0)
+			return -1;
 	}
 	return 0;
 fail:
@@ -1706,6 +1749,7 @@ int expwrite_zeroes(struct nbd_request* req, CLIENT* client, int fua) {
 			free(buf);
 			return ret;
 		}
+		a += l;
 		len -= l;
 	}
 	free(buf);
@@ -1726,7 +1770,15 @@ int expflush(CLIENT *client) {
 	}
 
 	if (client->server->flags & F_WAIT) {
-		return fsync(client->difffile);
+		bool waiting;
+
+		/* Once the file has appeared, writes go to the export, and the
+		 * contents of the diff file have been copied there. */
+		pthread_rwlock_rdlock(&client->export_lock);
+		waiting = (client->export == NULL);
+		pthread_rwlock_unlock(&client->export_lock);
+		if (waiting)
+			return fsync(client->difffile);
 	}
 
 	if (client->server->flags & F_TREEFILES ) {
@@ -1924,17 +1976,17 @@ int set_peername(int net, CLIENT *client) {
 
 int commit_diff(CLIENT* client, bool lock, int fhandle){
 	int dirtycount = 0;
-	int pagecount = client->exportsize/DIFFPAGESIZE;
+	off_t pagecount = diff_page_count(client);
 	off_t offset;
 	char* buf = malloc(sizeof(char)*DIFFPAGESIZE);
 
-	for (int i=0; i<pagecount; i++){
+	for (off_t i=0; i<pagecount; i++){
 		offset = DIFFPAGESIZE*i;
 		if (lock)
 			pthread_rwlock_wrlock(&client->export_lock);
 		if (client->difmap[i] != (uint32_t)-1){
 			dirtycount += 1;
-			DEBUG("flushing dirty page %d, offset %ld\n", i, offset);
+			DEBUG("flushing dirty page %lld, offset %lld\n", (long long)i, (long long)offset);
 			if (pread(client->difffile, buf, DIFFPAGESIZE, client->difmap[i]*DIFFPAGESIZE) != DIFFPAGESIZE) {
 				msg(LOG_WARNING, "could not read while committing diff: %m");
 				if(lock) {
@@ -1942,7 +1994,9 @@ int commit_diff(CLIENT* client, bool lock, int fhandle){
 				}
 				break;
 			}
-			if (pwrite(fhandle, buf, DIFFPAGESIZE, offset) != DIFFPAGESIZE) {
+			/* Don't write beyond the end of the export */
+			size_t len = diff_page_len(client, offset);
+			if (pwrite(fhandle, buf, len, offset) != len) {
 				msg(LOG_WARNING, "could not write while committing diff: %m");
 				if (lock) {
 					pthread_rwlock_unlock(&client->export_lock);
@@ -2145,11 +2199,11 @@ bool copyonwrite_prepare(CLIENT* client) {
 		err("Could not create diff file (%m)");
 		return false;
 	}
-	if ((client->difmap=calloc(client->exportsize/DIFFPAGESIZE,sizeof(uint32_t)))==NULL) {
+	if ((client->difmap=calloc(diff_page_count(client),sizeof(uint32_t)))==NULL) {
 		err("Could not allocate memory");
 		return false;
 	}
-	for (i=0;i<client->exportsize/DIFFPAGESIZE;i++) client->difmap[i]=(uint32_t)-1;
+	for (i=0;i<diff_page_count(client);i++) client->difmap[i]=(uint32_t)-1;
 
 	return true;
 }
