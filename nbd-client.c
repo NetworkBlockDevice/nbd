@@ -1052,6 +1052,36 @@ static bool device_disconnected(int device_index) {
 	return netlink_check_conn(devname, 0) == 1;
 }
 
+/* The kernel keeps using the flags that the export had when the device was set
+ * up, as they can't be changed when reconnecting. Returns NULL if that is fine
+ * with the flags that the export has now, or a description of the problem. */
+static const char *incompatible_flags(uint16_t old_flags, uint16_t new_flags, int nconn) {
+	uint16_t lost = old_flags & ~new_flags;
+	uint16_t gained = new_flags & ~old_flags;
+
+	/* The remaining flags only matter for writing */
+	if (old_flags & NBD_FLAG_READ_ONLY)
+		return NULL;
+	if (gained & NBD_FLAG_READ_ONLY)
+		return "is now read-only";
+	/* The kernel would never flush, so we could lose data */
+	if (gained & NBD_FLAG_SEND_FLUSH)
+		return "now needs to be flushed";
+	if (lost & NBD_FLAG_SEND_FLUSH)
+		return "no longer supports flushing";
+	/* The kernel only uses FUA together with flushes */
+	if ((lost & NBD_FLAG_SEND_FUA) && (old_flags & NBD_FLAG_SEND_FLUSH))
+		return "no longer supports FUA";
+	if (lost & NBD_FLAG_SEND_TRIM)
+		return "no longer supports trimming";
+	if (lost & NBD_FLAG_SEND_WRITE_ZEROES)
+		return "no longer supports writing zeroes";
+	/* A flush might not cover writes from the other connections */
+	if (nconn > 1 && (lost & NBD_FLAG_CAN_MULTI_CONN))
+		return "no longer supports multiple connections";
+	return NULL;
+}
+
 /* Try to reconnect once. This runs in its own process, as most errors, such as
  * the server closing the connection during negotiation, cause us to exit. */
 static void G_GNUC_NORETURN reconnect_once(persist_connection_t *persist_conn) {
@@ -1066,6 +1096,7 @@ static void G_GNUC_NORETURN reconnect_once(persist_connection_t *persist_conn) {
 
 	for (i = 0; i < cur_client->nconn; i++) {
 		uint16_t flags = 0;
+		const char *problem;
 
 		sockfds[i] = cur_client->b_unix ? openunix() : opennet(persist_conn->conn);
 		if (sockfds[i] < 0)
@@ -1073,11 +1104,15 @@ static void G_GNUC_NORETURN reconnect_once(persist_connection_t *persist_conn) {
 
 		if (cur_client->preinit)
 			continue;
-		/* TODO: Compare flags with original connection */
 		negotiate(&sockfds[i], &flags, 0, NBD_FLAG_C_FIXED_NEWSTYLE, 0);
 		if (!cur_client->force_size64 && cur_client->size64 != persist_conn->size64) {
 			fprintf(stderr, "Size of the device changed from %" PRIu64 " to %" PRIu64 " bytes\n",
 				persist_conn->size64, cur_client->size64);
+			exit(PERSIST_EXIT_FATAL);
+		}
+		problem = incompatible_flags(persist_conn->flags, flags, cur_client->nconn);
+		if (problem) {
+			fprintf(stderr, "The export %s\n", problem);
 			exit(PERSIST_EXIT_FATAL);
 		}
 	}

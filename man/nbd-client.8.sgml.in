@@ -293,8 +293,10 @@ manpage.1: manpage.sgml
 	    server or something similar. It keeps trying until it
 	    succeeds, or until the device is disconnected using the
 	    <option>-d</option> option. If the size of the export
-	    has changed when reconnecting, &dhpackage; disconnects
-	    the device and exits.</para>
+	    has changed when reconnecting, or its flags have changed
+	    in a way that the device can't handle (for example, if it
+	    is now read-only), &dhpackage; disconnects the device and
+	    exits.</para>
 	</listitem>
       </varlistentry>
       <varlistentry>

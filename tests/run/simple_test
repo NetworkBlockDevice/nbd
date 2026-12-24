@@ -576,6 +576,73 @@ EOF
 
 		set -e
 		;;
+	*/persistflags)
+		# Test that -persist only reconnects if the flags of the export
+		# are still compatible with those that the kernel uses
+		SERVER_PRELOAD="$LD_PRELOAD"
+		MOCK_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD }$(pwd)/libnl_mock.so"
+
+		# Start a server on the given port, with the given export options
+		start_server() {
+			cat >"${tmpdir}/$1.conf" <<EOF
+[generic]
+	port = $1
+[export]
+	exportname = $tmpnam
+	$2
+EOF
+			LD_PRELOAD="$SERVER_PRELOAD" ../../nbd-server -C "${tmpdir}/$1.conf" -p "${tmpdir}/$1.pid"
+		}
+
+		# Usage: check <port> <expected message> <old option> <new option> [<client options>]
+		check() {
+			port=$1 expected=$2 old=$3 new=$4
+			shift 4
+			out="${tmpdir}/$port.out"
+			start_server "$port" "$old"
+			sleep $DELAY
+			( sleep 1.5
+			  kill "$(cat "${tmpdir}/$port.pid")"
+			  sleep 0.3
+			  start_server "$port" "$new" ) &
+			LD_PRELOAD="$MOCK_PRELOAD" MOCK_DEVICE_CONNECTED=1 \
+			MOCK_PERSIST_TRIGGER=1 MOCK_PERSIST_INDEX=0 MOCK_PERSIST_DELAY=3 \
+			timeout 8s ../../nbd-client -N export 127.0.0.1 "$port" /dev/nbd0 -persist "$@" >"$out" 2>&1
+			ret=$?
+			kill "$(cat "${tmpdir}/$port.pid")"
+			# If it reconnects, then it runs until the timeout
+			if [ "$expected" = reconnected ]; then
+				[ $ret -eq 124 ] && grep -q "Reconfigure message validation passed" "$out"
+			else
+				[ $ret -eq 1 ] && grep -q "The export $expected" "$out" &&
+				! grep -q "Reconfigure message validation passed" "$out"
+			fi
+			if [ $? -eq 0 ]; then
+				echo "✓ '$old' -> '$new' $*: $expected"
+			else
+				echo "✗ '$old' -> '$new' $*: not $expected (exit code $ret)"
+				cat "$out"
+				touch "${tmpdir}/failed"
+			fi
+		}
+
+		set +e
+		check 11001 "reconnected" "" "rotational = true" &
+		check 11002 "reconnected" "" "trim = true" &
+		check 11003 "reconnected" "flush = true" "readonly = true" -readonly &
+		check 11004 "is now read-only" "" "readonly = true" &
+		check 11005 "now needs to be flushed" "" "flush = true" &
+		check 11006 "no longer supports flushing" "flush = true" "" &
+		check 11007 "no longer supports trimming" "trim = true" "" &
+		check 11008 "no longer supports multiple connections" "" "copyonwrite = true" -connections 2 &
+		check 11009 "reconnected" "" "copyonwrite = true" &
+		wait
+		set -e
+		retval=0
+		if [ -e "${tmpdir}/failed" ]; then
+			retval=1
+		fi
+		;;
 	*)
 		echo "E: unknown test $1"
 		exit 1
