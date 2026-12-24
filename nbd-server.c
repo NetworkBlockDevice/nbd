@@ -183,7 +183,9 @@ int dontfork = 0;
  **/
 #define OFFT_MAX ~((off_t)1<<(sizeof(off_t)*8-1))
 #define BUFSIZE ((1024*1024)+sizeof(struct nbd_reply)) /**< Size of buffer that can hold requests */
-#define DIFFPAGESIZE 4096 /**< diff file uses those chunks */
+/** Size of the chunks that the diff file uses. This is an off_t, so that
+ * multiplying it by a page number doesn't overflow for large files. */
+#define DIFFPAGESIZE ((off_t)4096)
 
 /** Global flags: */
 #define F_OLDSTYLE 1	  /**< Allow oldstyle (port-based) exports */
@@ -1949,17 +1951,17 @@ int set_peername(int net, CLIENT *client) {
 
 int commit_diff(CLIENT* client, bool lock, int fhandle){
 	int dirtycount = 0;
-	int pagecount = client->exportsize/DIFFPAGESIZE;
+	off_t pagecount = client->exportsize/DIFFPAGESIZE;
 	off_t offset;
 	char* buf = malloc(sizeof(char)*DIFFPAGESIZE);
 
-	for (int i=0; i<pagecount; i++){
+	for (off_t i=0; i<pagecount; i++){
 		offset = DIFFPAGESIZE*i;
 		if (lock)
 			pthread_rwlock_wrlock(&client->export_lock);
 		if (client->difmap[i] != (uint32_t)-1){
 			dirtycount += 1;
-			DEBUG("flushing dirty page %d, offset %ld\n", i, offset);
+			DEBUG("flushing dirty page %lld, offset %lld\n", (long long)i, (long long)offset);
 			if (pread(client->difffile, buf, DIFFPAGESIZE, client->difmap[i]*DIFFPAGESIZE) != DIFFPAGESIZE) {
 				msg(LOG_WARNING, "could not read while committing diff: %m");
 				if(lock) {

@@ -60,6 +60,7 @@ static gchar *certfile = NULL;
 static gchar *keyfile = NULL;
 static gchar *cacertfile = NULL;
 static gchar *tlshostname = NULL;
+static pid_t server_pid = 0;
 
 typedef enum {
 	CONNECTION_TYPE_INIT_PASSWD,
@@ -791,6 +792,19 @@ static int wait_until_readable(int sock, uint64_t from)
 	return retval;
 }
 
+/* Tell a server with a waitfile export to switch to the real file, and wait
+ * until it has done so. The block at the given offset must not have been
+ * written before. */
+static int switch_to_real_file(int sock, uint64_t unused)
+{
+	if (kill(server_pid, SIGUSR1) < 0) {
+		snprintf(errstr, errstr_len, "Could not signal server: %s",
+			 strerror(errno));
+		return -1;
+	}
+	return wait_until_readable(sock, unused);
+}
+
 int oversize_test(char *name, int sock, char close_sock, int testflags)
 {
 	int retval = 0;
@@ -956,6 +970,76 @@ int zeroes_test(char *name, int sock, char close_sock, int testflags)
 		retval = close_connection(sock, CONNECTION_CLOSE_PROPERLY);
 	g_message("Write zeroes test completed. No errors encountered.");
 err:
+	return retval;
+}
+
+/* Check that each block has the data that offsets_test() has written */
+static int offsets_check(int sock, const uint64_t *blocks, size_t count,
+			 const char *when)
+{
+	char buf[4096], expected[4096];
+	int retval;
+	size_t i;
+
+	for (i = 0; i < count; i++) {
+		if ((retval = do_request(sock, NBD_CMD_READ, blocks[i],
+					 buf, sizeof(buf))) < 0)
+			return retval;
+		memset(expected, 'A' + i, sizeof(expected));
+		if (memcmp(buf, expected, sizeof(buf))) {
+			snprintf(errstr, errstr_len,
+				 "Wrong data at offset %llu %s: expected %c, got 0x%02x",
+				 (unsigned long long)blocks[i], when,
+				 expected[0], (unsigned char)buf[0]);
+			return -1;
+		}
+	}
+	return 0;
+}
+
+/* Write different data to blocks which have the same offset modulo 2GiB or
+ * 4GiB, and check that they don't end up in the same place. If the PID of a
+ * server with a waitfile export is given, then also check them after telling it
+ * to switch to the real file. */
+int offsets_test(char *name, int sock, char close_sock, int testflags)
+{
+	const uint64_t gib = 1024 * 1024 * 1024;
+	const uint64_t blocks[] = { 0, 2 * gib, 4 * gib, 6 * gib };
+	const uint64_t unused = gib;
+	char buf[4096];
+	int serverflags = 0;
+	int retval = 0;
+	size_t i;
+
+	if ((sock =
+		 setup_connection_common(sock, name,
+				  CONNECTION_TYPE_FULL,
+				  &serverflags, testflags)) < 0) {
+		g_warning("Could not open socket: %s", errstr);
+		return -1;
+	}
+
+	for (i = 0; i < G_N_ELEMENTS(blocks); i++) {
+		memset(buf, 'A' + i, sizeof(buf));
+		if ((retval = do_request(sock, NBD_CMD_WRITE, blocks[i],
+					      buf, sizeof(buf))) < 0)
+			goto err;
+	}
+
+	if ((retval = offsets_check(sock, blocks, G_N_ELEMENTS(blocks),
+				    "after writing")) < 0)
+		goto err;
+	if (server_pid) {
+		if ((retval = switch_to_real_file(sock, unused)) < 0)
+			goto err;
+		if ((retval = offsets_check(sock, blocks, G_N_ELEMENTS(blocks),
+					    "after switching to the real file")) < 0)
+			goto err;
+	}
+	g_message("Offsets test completed. No errors encountered.");
+err:
+	if (close_sock)
+		close_connection(sock, CONNECTION_CLOSE_PROPERLY);
 	return retval;
 }
 
@@ -1936,7 +2020,7 @@ int main(int argc, char **argv)
 		exit(EXIT_FAILURE);
 	}
 	logging(MY_NAME);
-	while ((c = getopt(argc, argv, "FN:t:owfilu:hzsC:K:A:H:I")) >= 0) {
+	while ((c = getopt(argc, argv, "FN:t:owfilu:hzsbW:C:K:A:H:I")) >= 0) {
 		switch (c) {
 		case 1:
 			handle_nonopt(optarg, &hostname, &p);
@@ -1978,6 +2062,12 @@ int main(int argc, char **argv)
 			break;
 		case 'h':
 			test = handshake_test;
+			break;
+		case 'b':
+			test = offsets_test;
+			break;
+		case 'W':
+			server_pid = strtol(optarg, NULL, 10);
 			break;
 		case 's':
 			test = sync_test;

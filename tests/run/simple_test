@@ -458,6 +458,41 @@ EOF
 		./nbd-tester-client -N export1 -s -f localhost
 		retval=$?
 	;;
+	*/cowoffsets)
+		# Test copy-on-write with offsets in the diff file above 4GiB. All
+		# files are sparse.
+		dd if=/dev/zero of=$tmpnam bs=1 count=0 seek=8589934592 2>/dev/null
+		cat >${conffile} <<EOF
+[generic]
+[export1]
+	exportname = $tmpnam
+	copyonwrite = true
+	sparse_cow = true
+EOF
+		../../nbd-server -C ${conffile} -p ${pidfile} &
+		PID=$!
+		sleep $DELAY
+		./nbd-tester-client -N export1 -b localhost
+		retval=$?
+	;;
+	*/waitfileoffsets)
+		# Test that waitfile copies the diff file to the right offsets
+		# in an export of more than 4GiB. All files are sparse.
+		dd if=/dev/zero of=$tmpnam bs=1 count=0 seek=8589934592 2>/dev/null
+		cat >${conffile} <<EOF
+[generic]
+[export1]
+	exportname = $tmpnam
+	filesize = 8589934592
+	waitfile = true
+EOF
+		# With -d, there is only one process to send the signal to
+		../../nbd-server -d -C ${conffile} -p ${pidfile} &
+		PID=$!
+		sleep $DELAY
+		./nbd-tester-client -N export1 -b -W $PID localhost
+		retval=$?
+	;;
 	*/connstatus)
                 export LD_PRELOAD="$(pwd)/libnl_mock.so"
 		retval=0
