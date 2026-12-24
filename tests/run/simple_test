@@ -753,6 +753,38 @@ EOF
 
 		set -e
 		;;
+	*/persistnonetlink)
+		# Test that -persist with -nonetlink reconnects if the connection
+		# is lost, but not if the user disconnected the device
+		cat > ${conffile} <<EOF
+[generic]
+[export]
+	exportname = $tmpnam
+EOF
+		../../nbd-server -C ${conffile} -p ${pidfile} &
+		PID=$!
+		sleep $DELAY
+
+		# The client needs something it can open. This must not have the
+		# name of a real device, as it would look that up in /sys.
+		touch ${tmpdir}/nbd-mock
+		MOCK_IOCTL_LOG=${tmpdir}/ioctl.log \
+		LD_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD }$(pwd)/libioctl_mock.so" \
+		../../nbd-client -N export 127.0.0.1 ${tmpdir}/nbd-mock -nonetlink -persist
+		sleep 4
+		cat >${tmpdir}/expected.log <<EOF
+connected
+connection lost
+connected
+disconnected by user
+EOF
+		if diff ${tmpdir}/expected.log ${tmpdir}/ioctl.log; then
+			retval=0
+		else
+			echo "E: client did not behave as expected"
+			retval=1
+		fi
+		;;
 	*)
 		echo "E: unknown test $1"
 		exit 1

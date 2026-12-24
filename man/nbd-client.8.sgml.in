@@ -291,6 +291,13 @@ manpage.1: manpage.sgml
 	    immediately try to reconnect an nbd device if the
 	    connection ever drops unexpectedly due to a lost
 	    server or something similar.</para>
+	  <para>When this is combined with <option>-nonetlink</option>,
+	    the kernel can only set up the device again once it is no
+	    longer in use, so &dhpackage; waits until e.g. a file system on
+	    it has been unmounted. In addition, the device should only be
+	    disconnected with the <option>-d</option> option of
+	    &dhpackage;. If another program does so, then &dhpackage; can't
+	    tell that from a lost connection, and will reconnect.</para>
 	</listitem>
       </varlistentry>
       <varlistentry>
