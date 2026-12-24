@@ -25,6 +25,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <netinet/in.h>
 #include <netdb.h>
@@ -144,6 +145,10 @@ static int callback(struct nl_msg *msg, void *arg) {
 	return NL_OK;
 }
 
+/* The kernel only allows reconfiguring a device that has an identifier if we
+ * specify the same one again */
+static const char *backend_identifier;
+
 static struct nl_sock *get_nbd_socket(int *driver_id) {
 	struct nl_sock *socket;
 
@@ -188,6 +193,7 @@ static void netlink_configure(int index, int *sockfds, uint16_t flags,
 		NLA_PUT_U64(msg, NBD_ATTR_DEAD_CONN_TIMEOUT, 30); /* Default 30 seconds for persist mode */
 	if (identifier)
 		NLA_PUT_STRING(msg, NBD_ATTR_BACKEND_IDENTIFIER, identifier);
+	backend_identifier = identifier;
 
 	sock_attr = nla_nest_start(msg, NBD_ATTR_SOCKETS);
 	if (!sock_attr)
@@ -978,67 +984,6 @@ static int persist_callback(struct nl_msg *msg, void *arg) {
 	return NL_OK;
 }
 
-/* Exponential backoff reconnection with maximum 3 minutes */
-static int reconnect_with_backoff(persist_connection_t *persist_conn, int *new_sockfds) {
-	int backoff_time = 1; /* Start with 1 second */
-	int max_backoff = 180; /* Maximum 3 minutes */
-	int attempt = 0;
-	int i;
-	
-	while (backoff_time <= max_backoff) {
-		fprintf(stderr, "Reconnection attempt %d, waiting %d seconds...\n", 
-			attempt + 1, backoff_time);
-		
-		sleep(backoff_time);
-		
-		/* Try to establish all connections */
-		for (i = 0; i < cur_client->nconn; i++) {
-			if (cur_client->b_unix) {
-				new_sockfds[i] = openunix();
-			} else {
-				new_sockfds[i] = opennet(persist_conn->conn);
-			}
-			
-			if (new_sockfds[i] < 0) {
-				/* Connection failed, clean up and retry */
-				int j;
-				for (j = 0; j < i; j++) {
-					close(new_sockfds[j]);
-				}
-				break;
-			}
-			
-			/* Negotiate connection parameters */
-			if (!cur_client->preinit) {
-				uint16_t new_flags = 0;
-				negotiate(&new_sockfds[i], &new_flags, 0, NBD_FLAG_C_FIXED_NEWSTYLE, 0);
-				/* TODO: Save and compare flags with original connection */
-			}
-		}
-		
-		/* Check if all connections were successful */
-		int all_success = 1;
-		for (i = 0; i < cur_client->nconn; i++) {
-			if (new_sockfds[i] < 0) {
-				all_success = 0;
-				break;
-			}
-		}
-		
-		if (all_success) {
-			fprintf(stderr, "Successfully reconnected after %d attempts\n", attempt + 1);
-			return 0;
-		}
-		
-		/* Exponential backoff */
-		backoff_time *= 2;
-		attempt++;
-	}
-	
-	fprintf(stderr, "Failed to reconnect after %d attempts, giving up\n", attempt);
-	return -1;
-}
-
 /* Send reconfigure message to kernel */
 static int netlink_reconfigure(int device_index, int *sockfds) {
 	struct nl_sock *socket;
@@ -1055,6 +1000,8 @@ static int netlink_reconfigure(int device_index, int *sockfds) {
 		    NBD_CMD_RECONFIGURE, 0);
 	if (device_index >= 0)
 		NLA_PUT_U32(msg, NBD_ATTR_INDEX, device_index);
+	if (backend_identifier)
+		NLA_PUT_STRING(msg, NBD_ATTR_BACKEND_IDENTIFIER, backend_identifier);
 
 	sock_attr = nla_nest_start(msg, NBD_ATTR_SOCKETS);
 	if (!sock_attr)
@@ -1082,6 +1029,182 @@ static int netlink_reconfigure(int device_index, int *sockfds) {
 nla_put_failure:
 	err("Failed to create reconfigure netlink message\n");
 	return -1;
+}
+
+/* Maximum time between two attempts to reconnect, in seconds */
+#define PERSIST_MAX_BACKOFF 180
+/* Maximum time that one attempt to reconnect may take, in seconds */
+#define PERSIST_ATTEMPT_TIMEOUT 60
+/* How often to check whether the device was disconnected, in seconds */
+#define PERSIST_CHECK_INTERVAL 5
+/* Exit code of the reconnecting process if there is no point in retrying */
+#define PERSIST_EXIT_FATAL 100
+
+/* The kernel does not notify us when the user disconnects the device, so we
+ * have to ask. Note that a device which merely lost its connection still counts
+ * as connected here. */
+static bool device_disconnected(int device_index) {
+	char devname[32];
+
+	if (device_index < 0)
+		return false;
+	snprintf(devname, sizeof devname, "nbd%d", device_index);
+	return netlink_check_conn(devname, 0) == 1;
+}
+
+/* The kernel keeps using the flags that the export had when the device was set
+ * up, as they can't be changed when reconnecting. Returns NULL if that is fine
+ * with the flags that the export has now, or a description of the problem. */
+static const char *incompatible_flags(uint16_t old_flags, uint16_t new_flags, int nconn) {
+	static const struct {
+		uint16_t flag;
+		bool gained;
+		const char *description;
+	} problems[] = {
+		{ NBD_FLAG_READ_ONLY, true, "is now read-only" },
+		/* The kernel would never flush, so we could lose data */
+		{ NBD_FLAG_SEND_FLUSH, true, "now needs to be flushed" },
+		{ NBD_FLAG_SEND_FLUSH, false, "no longer supports flushing" },
+		{ NBD_FLAG_SEND_FUA, false, "no longer supports FUA" },
+		{ NBD_FLAG_SEND_TRIM, false, "no longer supports trimming" },
+		{ NBD_FLAG_SEND_WRITE_ZEROES, false, "no longer supports writing zeroes" },
+		{ NBD_FLAG_CAN_MULTI_CONN, false, "no longer supports multiple connections" },
+	};
+	uint16_t lost = old_flags & ~new_flags;
+	uint16_t gained = new_flags & ~old_flags;
+	size_t i;
+
+	/* The remaining flags only matter for writing */
+	if (old_flags & NBD_FLAG_READ_ONLY)
+		return NULL;
+	/* The kernel only uses FUA together with flushes */
+	if (!(old_flags & NBD_FLAG_SEND_FLUSH))
+		lost &= ~NBD_FLAG_SEND_FUA;
+	/* With several connections, a flush might not cover writes from the
+	 * other ones any more */
+	if (nconn == 1)
+		lost &= ~NBD_FLAG_CAN_MULTI_CONN;
+
+	for (i = 0; i < sizeof(problems) / sizeof(problems[0]); i++) {
+		if ((problems[i].gained ? gained : lost) & problems[i].flag)
+			return problems[i].description;
+	}
+	return NULL;
+}
+
+/* Try to reconnect once. This runs in its own process, as most errors, such as
+ * the server closing the connection during negotiation, cause us to exit. */
+static void G_GNUC_NORETURN reconnect_once(persist_connection_t *persist_conn) {
+	int *sockfds = malloc(sizeof(int) * cur_client->nconn);
+	int i;
+
+	if (!sockfds)
+		err("Cannot allocate socket fd array");
+
+	/* Don't wait forever for a server that does not respond */
+	alarm(PERSIST_ATTEMPT_TIMEOUT);
+
+	for (i = 0; i < cur_client->nconn; i++) {
+		uint16_t flags = 0;
+		const char *problem;
+
+		sockfds[i] = cur_client->b_unix ? openunix() : opennet(persist_conn->conn);
+		if (sockfds[i] < 0)
+			exit(EXIT_FAILURE);
+
+		if (cur_client->preinit)
+			continue;
+		negotiate(&sockfds[i], &flags, 0, NBD_FLAG_C_FIXED_NEWSTYLE, 0);
+		if (!cur_client->force_size64 && cur_client->size64 != persist_conn->size64) {
+			fprintf(stderr, "Size of the device changed from %" PRIu64 " to %" PRIu64 " bytes\n",
+				persist_conn->size64, cur_client->size64);
+			exit(PERSIST_EXIT_FATAL);
+		}
+		problem = incompatible_flags(persist_conn->flags, flags, cur_client->nconn);
+		if (problem) {
+			fprintf(stderr, "The export %s\n", problem);
+			exit(PERSIST_EXIT_FATAL);
+		}
+	}
+
+	alarm(0);
+	/* The kernel takes its own references to the sockets */
+	if (netlink_reconfigure(persist_conn->device_index, sockfds) < 0)
+		exit(EXIT_FAILURE);
+	exit(EXIT_SUCCESS);
+}
+
+/* Run reconnect_once() in a child process, and return whether it succeeded.
+ * Does not return if there is no point in trying again. */
+static bool try_reconnect(persist_connection_t *persist_conn) {
+	char devname[32];
+	int status;
+	pid_t pid;
+
+	/* Don't let the child print our buffered messages again */
+	fflush(stdout);
+	pid = fork();
+	if (pid == 0)
+		reconnect_once(persist_conn);
+	if (pid < 0) {
+		err_nonfatal("Could not fork to reconnect: %m");
+		return false;
+	}
+
+	while (waitpid(pid, &status, 0) < 0) {
+		if (errno != EINTR)
+			err("Could not wait for reconnecting process: %m");
+	}
+	if (WIFSIGNALED(status)) {
+		if (WTERMSIG(status) == SIGALRM)
+			fprintf(stderr, "Timeout while reconnecting\n");
+		return false;
+	}
+	if (WEXITSTATUS(status) == PERSIST_EXIT_FATAL) {
+		/* Without us, nobody would reconnect the device, so don't
+		 * leave it behind. */
+		snprintf(devname, sizeof devname, "nbd%d", persist_conn->device_index);
+		netlink_disconnect(devname);
+		err("Cannot reconnect, device disconnected");
+	}
+	return WEXITSTATUS(status) == EXIT_SUCCESS;
+}
+
+/* Sleep for the given number of seconds. Returns false if the device was
+ * disconnected in the meantime. */
+static bool sleep_while_connected(int device_index, int seconds) {
+	while (seconds > 0) {
+		int now = seconds < PERSIST_CHECK_INTERVAL ? seconds : PERSIST_CHECK_INTERVAL;
+
+		sleep(now);
+		seconds -= now;
+		if (device_disconnected(device_index))
+			return false;
+	}
+	return true;
+}
+
+/* Reconnect with exponential backoff, until it works. Returns false if the
+ * device was disconnected in the meantime. */
+static bool reconnect_with_backoff(persist_connection_t *persist_conn) {
+	int backoff_time = 1;
+	int attempt;
+
+	for (attempt = 1; ; attempt++) {
+		fprintf(stderr, "Reconnection attempt %d, waiting %d seconds...\n",
+			attempt, backoff_time);
+		if (!sleep_while_connected(persist_conn->device_index, backoff_time))
+			return false;
+
+		if (try_reconnect(persist_conn)) {
+			fprintf(stderr, "Successfully reconnected after %d attempts\n", attempt);
+			return true;
+		}
+
+		backoff_time *= 2;
+		if (backoff_time > PERSIST_MAX_BACKOFF)
+			backoff_time = PERSIST_MAX_BACKOFF;
+	}
 }
 
 /* Cleanup function for persist connection */
@@ -1130,7 +1253,9 @@ static int persist_mode_main(int device_index, int *initial_sockfds, uint16_t co
 		persist_conn.conn->hostname = strdup(cur_client->hostn);
 		persist_conn.conn->port = strdup(cur_client->port);
 		/* Perform initial address resolution and save */
-		opennet(persist_conn.conn);
+		ret = opennet(persist_conn.conn);
+		if (ret >= 0)
+			close(ret);
 	}
 
 	/* Set up signal handling for clean shutdown */
@@ -1171,6 +1296,7 @@ static int persist_mode_main(int device_index, int *initial_sockfds, uint16_t co
 	while (1) {
 		fd_set readfds;
 		int max_fd = nl_socket_get_fd(mcast_socket);
+		struct timespec timeout = { .tv_sec = PERSIST_CHECK_INTERVAL };
 
 		FD_ZERO(&readfds);
 		FD_SET(max_fd, &readfds);
@@ -1178,7 +1304,7 @@ static int persist_mode_main(int device_index, int *initial_sockfds, uint16_t co
 		/* Temporarily unblock signals for pselect */
 		sigprocmask(SIG_SETMASK, &oldmask, NULL);
 
-		ret = pselect(max_fd + 1, &readfds, NULL, NULL, NULL, &oldmask);
+		ret = pselect(max_fd + 1, &readfds, NULL, NULL, &timeout, &oldmask);
 
 		/* Re-block signals */
 		sigprocmask(SIG_BLOCK, &mask, NULL);
@@ -1195,17 +1321,21 @@ static int persist_mode_main(int device_index, int *initial_sockfds, uint16_t co
 			/* Process netlink messages */
 			nl_recvmsgs_default(mcast_socket);
 			if(persist_conn.link_dead) {
-				int *new_sockfds = malloc(sizeof(int) * cur_client->nconn);
-				if(!new_sockfds) {
-					err("Cannot allocate socket fd array");
-				}
+				bool reconnected;
 
-				if(reconnect_with_backoff(&persist_conn, new_sockfds) == 0
-						&& netlink_reconfigure(device_index, new_sockfds) == 0) {
-					persist_conn.link_dead = 0;
+				/* This may take a while, so allow interrupting it */
+				sigprocmask(SIG_SETMASK, &oldmask, NULL);
+				reconnected = reconnect_with_backoff(&persist_conn);
+				sigprocmask(SIG_BLOCK, &mask, NULL);
+				if(!reconnected) {
+					fprintf(stderr, "Device was disconnected, exiting\n");
+					break;
 				}
-				free(new_sockfds);
+				persist_conn.link_dead = false;
 			}
+		} else if (ret == 0 && device_disconnected(device_index)) {
+			fprintf(stderr, "Device was disconnected, exiting\n");
+			break;
 		}
 	}
 

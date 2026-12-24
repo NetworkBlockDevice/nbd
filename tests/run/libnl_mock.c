@@ -51,6 +51,8 @@ static void *status_callback_arg = NULL;
 /* Callback function to simulate persist mode responses */
 static nl_recvmsg_msg_cb_t persist_callback_func = NULL;
 static void *persist_callback_arg = NULL;
+/* The socket that joined the multicast group, i.e. the one for persist mode */
+static struct nl_sock *persist_sock = NULL;
 
 /* Initialize real function pointers */
 static void init_real_functions(void) {
@@ -271,6 +273,8 @@ int pselect(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, cons
 	call_count++;
 
 	if (trigger && call_count == 1) {
+		if (getenv("MOCK_PERSIST_DELAY"))
+			sleep(atoi(getenv("MOCK_PERSIST_DELAY")));
 		printf("MOCK: pselect() - returning ready for first persist poll\n");
 		return 1;
 	}
@@ -329,9 +333,8 @@ int nl_socket_modify_cb(struct nl_sock *sock, enum nl_cb_type type, enum nl_cb_k
 
 	/* Store the callback for status queries and persist mode */
 	if (type == NL_CB_VALID && kind == NL_CB_CUSTOM) {
-		/* Use a simple heuristic - if func is not NULL, store it as persist callback */
-		/* In practice, the persist mode callback is the last one registered */
-		if (func && !status_callback_func) {
+		/* The persist mode socket has already joined the multicast group */
+		if (func && sock != persist_sock) {
 			status_callback_func = func;
 			status_callback_arg = arg;
 			printf("MOCK: nl_socket_modify_cb() - callback registered for status queries\n");
@@ -353,6 +356,7 @@ int nl_socket_add_membership(struct nl_sock *sock, int group) {
 	init_real_functions();
 
 	if (group == mock_group_id) {
+		persist_sock = sock;
 		printf("MOCK: nl_socket_add_membership() - joined nbd_mc_group (group %d)\n", group);
 		return 0;
 	}
@@ -462,7 +466,7 @@ int nl_recvmsgs_default(struct nl_sock *sock) {
 	printf("MOCK: nl_recvmsgs_default() - simulating response\n");
 
 	/* If asked, send a link-dead multicast for persist mode tests. */
-	if (getenv("MOCK_PERSIST_TRIGGER") && persist_callback_func && persist_callback_arg) {
+	if (getenv("MOCK_PERSIST_TRIGGER") && sock == persist_sock && persist_callback_func && persist_callback_arg) {
 		const char *index_env = getenv("MOCK_PERSIST_INDEX");
 		static int link_dead_sent = 0;
 
@@ -477,7 +481,9 @@ int nl_recvmsgs_default(struct nl_sock *sock) {
 	}
 
 	/* If we have a registered callback, simulate a status response */
-	if (status_callback_func && status_callback_arg) {
+	if (sock != persist_sock && status_callback_func && status_callback_arg) {
+		if (getenv("MOCK_DEVICE_CONNECTED"))
+			mock_device_status = 1;
 		/* Create a mock response message */
 		struct nl_msg *response = real_nlmsg_alloc();
 		if (response) {
