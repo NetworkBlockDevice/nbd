@@ -353,6 +353,11 @@ manpage.1: manpage.sgml
 	    supported on UNIX domain sockets. If a UNIX domain socket is,
 	    then the server will not listen for TCP connections.
 	  </para>
+	  <para>
+	    The server removes the socket when it exits. If a previous
+	    server could not do so, for example because it was killed,
+	    then the socket is replaced when the server is started.
+	  </para>
 	</listitem>
       </varlistentry>
       <varlistentry>
