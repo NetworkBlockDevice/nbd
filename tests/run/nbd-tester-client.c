@@ -33,6 +33,7 @@
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <syslog.h>
 #include <unistd.h>
 #include "config.h"
@@ -60,6 +61,7 @@ static gchar *certfile = NULL;
 static gchar *keyfile = NULL;
 static gchar *cacertfile = NULL;
 static gchar *tlshostname = NULL;
+static pid_t server_pid = 0;
 
 typedef enum {
 	CONNECTION_TYPE_INIT_PASSWD,
@@ -746,6 +748,64 @@ end:
 	return retval;
 }
 
+/* Send one request, and wait for the reply. Returns -2 if the server reported an
+ * error, and -1 for any other failure. */
+static int do_request(int sock, uint32_t type, uint64_t from, char *buf,
+		      uint32_t len)
+{
+	static uint64_t cookie = 0;
+	struct nbd_request req;
+	int retval = 0;
+
+	req.magic = htonl(NBD_REQUEST_MAGIC);
+	req.type = htonl(type);
+	req.cookie = htonll(++cookie);
+	req.from = htonll(from);
+	req.len = htonl(len);
+	WRITE_ALL_ERR_RT(sock, &req, sizeof(req), err, -1,
+			 "Could not write request: %s", strerror(errno));
+	if ((type & NBD_CMD_MASK_COMMAND) == NBD_CMD_WRITE)
+		WRITE_ALL_ERR_RT(sock, buf, len, err, -1,
+				 "Could not write data: %s", strerror(errno));
+	if ((retval = read_packet_check_header(sock, 0, cookie)) < 0)
+		goto err;
+	if ((type & NBD_CMD_MASK_COMMAND) == NBD_CMD_READ)
+		READ_ALL_ERR_RT(sock, buf, len, err, -1,
+				"Could not read data: %s", strerror(errno));
+err:
+	return retval;
+}
+
+/* Read a block, and try again for up to 10 seconds if the server reports an
+ * error. With the waitfile option, blocks that were never written can only be
+ * read once the server has switched to the real file. */
+static int wait_until_readable(int sock, uint64_t from)
+{
+	char buf[4096];
+	int retval = -2;
+	int i;
+
+	for (i = 0; i < 100 && retval == -2; i++) {
+		if (i > 0)
+			usleep(100000);
+		retval = do_request(sock, NBD_CMD_READ, from, buf, sizeof(buf));
+	}
+	return retval;
+}
+
+/* Tell a server with a waitfile export to switch to the real file, and wait
+ * until it has done so. The block at the given offset must not have been
+ * written before. */
+static int switch_to_real_file(int sock, uint64_t unused)
+{
+	if (kill(server_pid, SIGUSR1) < 0) {
+		snprintf(errstr, errstr_len, "Could not signal server: %s",
+			 strerror(errno));
+		return -1;
+	}
+	return wait_until_readable(sock, unused);
+}
+
 int oversize_test(char *name, int sock, char close_sock, int testflags)
 {
 	int retval = 0;
@@ -828,6 +888,401 @@ err:
 	return retval;
 }
 
+/* The range that zeroes_test() zeroes, and blocks inside and around it */
+#define ZEROES_MIB (1024ULL * 1024)
+#define ZEROES_START 4096ULL
+#define ZEROES_LEN (129 * ZEROES_MIB)
+static const struct {
+	uint64_t offset;
+	bool zeroed;
+} zeroes_blocks[] = {
+	{ 0, false },
+	{ ZEROES_START, true },
+	{ ZEROES_START + 64 * ZEROES_MIB - 4096, true },
+	{ ZEROES_START + 64 * ZEROES_MIB, true },
+	{ ZEROES_START + 128 * ZEROES_MIB - 4096, true },
+	{ ZEROES_START + 128 * ZEROES_MIB, true },
+	{ ZEROES_START + ZEROES_LEN - 4096, true },
+	{ ZEROES_START + ZEROES_LEN, false },
+};
+
+/* Check that a block of zeroes_test() has been zeroed, or that it still has the
+ * original data */
+static int zeroes_check(int sock, uint64_t offset, bool zeroed)
+{
+	char expected[4096], buf[4096];
+	int retval;
+
+	memset(expected, zeroed ? 0 : 0xff, sizeof(expected));
+	if ((retval = do_request(sock, NBD_CMD_READ, offset,
+				 buf, sizeof(buf))) < 0)
+		return retval;
+	if (memcmp(buf, expected, sizeof(buf))) {
+		snprintf(errstr, errstr_len,
+			 "Block at offset %llu should%s have been zeroed",
+			 (unsigned long long)offset, zeroed ? "" : " not");
+		return -1;
+	}
+	return 0;
+}
+
+/* Zero a range that is larger than what the server handles in one go (64MiB),
+ * and check that all of it, and nothing else, is zeroed. */
+int zeroes_test(char *name, int sock, char close_sock, int testflags)
+{
+	char pattern[4096];
+	int serverflags = 0;
+	int retval = 0;
+	size_t i;
+
+	memset(pattern, 0xff, sizeof(pattern));
+
+	if ((sock =
+		 setup_connection_common(sock, name,
+				  CONNECTION_TYPE_FULL,
+				  &serverflags, testflags)) < 0) {
+		g_warning("Could not open socket: %s", errstr);
+		retval = -1;
+		goto err;
+	}
+	if (!(serverflags & NBD_FLAG_SEND_WRITE_ZEROES)) {
+		snprintf(errstr, errstr_len,
+			 "Server did not advertise NBD_FLAG_SEND_WRITE_ZEROES");
+		retval = -1;
+		goto err;
+	}
+
+	for (i = 0; i < G_N_ELEMENTS(zeroes_blocks); i++) {
+		if ((retval = do_request(sock, NBD_CMD_WRITE,
+					 zeroes_blocks[i].offset,
+					 pattern, sizeof(pattern))) < 0)
+			goto err;
+	}
+	if ((retval = do_request(sock, NBD_CMD_WRITE_ZEROES, ZEROES_START,
+				 NULL, ZEROES_LEN)) < 0)
+		goto err;
+	for (i = 0; i < G_N_ELEMENTS(zeroes_blocks); i++) {
+		if ((retval = zeroes_check(sock, zeroes_blocks[i].offset,
+					   zeroes_blocks[i].zeroed)) < 0)
+			goto err;
+	}
+
+	if (close_sock)
+		retval = close_connection(sock, CONNECTION_CLOSE_PROPERLY);
+	g_message("Write zeroes test completed. No errors encountered.");
+err:
+	return retval;
+}
+
+/* Check that each block has the data that offsets_test() has written */
+static int offsets_check(int sock, const uint64_t *blocks, size_t count,
+			 const char *when)
+{
+	char buf[4096], expected[4096];
+	int retval;
+	size_t i;
+
+	for (i = 0; i < count; i++) {
+		if ((retval = do_request(sock, NBD_CMD_READ, blocks[i],
+					 buf, sizeof(buf))) < 0)
+			return retval;
+		memset(expected, 'A' + i, sizeof(expected));
+		if (memcmp(buf, expected, sizeof(buf))) {
+			snprintf(errstr, errstr_len,
+				 "Wrong data at offset %llu %s: expected %c, got 0x%02x",
+				 (unsigned long long)blocks[i], when,
+				 expected[0], (unsigned char)buf[0]);
+			return -1;
+		}
+	}
+	return 0;
+}
+
+/* Write different data to blocks which have the same offset modulo 2GiB or
+ * 4GiB, and check that they don't end up in the same place. If the PID of a
+ * server with a waitfile export is given, then also check them after telling it
+ * to switch to the real file. */
+int offsets_test(char *name, int sock, char close_sock, int testflags)
+{
+	const uint64_t gib = 1024 * 1024 * 1024;
+	const uint64_t blocks[] = { 0, 2 * gib, 4 * gib, 6 * gib };
+	const uint64_t unused = gib;
+	char buf[4096];
+	int serverflags = 0;
+	int retval = 0;
+	size_t i;
+
+	if ((sock =
+		 setup_connection_common(sock, name,
+				  CONNECTION_TYPE_FULL,
+				  &serverflags, testflags)) < 0) {
+		g_warning("Could not open socket: %s", errstr);
+		return -1;
+	}
+
+	for (i = 0; i < G_N_ELEMENTS(blocks); i++) {
+		memset(buf, 'A' + i, sizeof(buf));
+		if ((retval = do_request(sock, NBD_CMD_WRITE, blocks[i],
+					      buf, sizeof(buf))) < 0)
+			goto err;
+	}
+
+	if ((retval = offsets_check(sock, blocks, G_N_ELEMENTS(blocks),
+				    "after writing")) < 0)
+		goto err;
+	if (server_pid) {
+		if ((retval = switch_to_real_file(sock, unused)) < 0)
+			goto err;
+		if ((retval = offsets_check(sock, blocks, G_N_ELEMENTS(blocks),
+					    "after switching to the real file")) < 0)
+			goto err;
+	}
+	g_message("Offsets test completed. No errors encountered.");
+err:
+	if (close_sock)
+		close_connection(sock, CONNECTION_CLOSE_PROPERLY);
+	return retval;
+}
+
+static int lastpage_check(int sock, uint64_t from, const char *expected,
+			  uint32_t len, const char *when)
+{
+	char buf[4096];
+	int retval = do_request(sock, NBD_CMD_READ, from, buf, len);
+
+	if (!retval && memcmp(buf, expected, len)) {
+		snprintf(errstr, errstr_len, "Wrong data at offset %llu %s",
+			 (unsigned long long)from, when);
+		retval = -1;
+	}
+	return retval;
+}
+
+/* Check reading and partially writing the last page, which has not been written
+ * to yet */
+static int lastpage_partial(int sock, uint64_t last)
+{
+	char tail[512];
+	int retval;
+
+	memset(tail, 'Z', sizeof(tail));
+	if ((retval = lastpage_check(sock, last, tail, sizeof(tail),
+				     "before writing")) < 0)
+		return retval;
+	/* The remainder comes from the original */
+	memset(tail + 100, 'P', 100);
+	if ((retval = do_request(sock, NBD_CMD_WRITE, last + 100,
+				 tail + 100, 100)) < 0)
+		return retval;
+	return lastpage_check(sock, last, tail, sizeof(tail),
+			      "after a partial write");
+}
+
+/* Check both the last and the first page */
+static int lastpage_check_both(int sock, uint64_t last, char *tail,
+			       size_t taillen, char *first, size_t firstlen,
+			       const char *when)
+{
+	int retval = lastpage_check(sock, last, tail, taillen, when);
+
+	if (retval < 0)
+		return retval;
+	return lastpage_check(sock, 0, first, firstlen, when);
+}
+
+/* Test an export with a diff file whose size is not a multiple of the page size
+ * of that file. The export must be two pages and 512 bytes, filled with 'Z'. If
+ * the PID of a server with a waitfile export is given, then tell it to switch
+ * to the real file, and check that as well. */
+int lastpage_test(char *name, int sock, char close_sock, int testflags)
+{
+	const uint64_t last = 2 * 4096;
+	char first[4096], tail[512];
+	int serverflags = 0;
+	int retval = 0;
+
+	if ((sock =
+		 setup_connection_common(sock, name,
+				  CONNECTION_TYPE_FULL,
+				  &serverflags, testflags)) < 0) {
+		g_warning("Could not open socket: %s", errstr);
+		return -1;
+	}
+	if (size != last + sizeof(tail)) {
+		snprintf(errstr, errstr_len, "Export has the wrong size");
+		retval = -1;
+		goto err;
+	}
+
+	if (!server_pid && (retval = lastpage_partial(sock, last)) < 0)
+		goto err;
+
+	memset(first, 'A', sizeof(first));
+	memset(tail, 'B', sizeof(tail));
+	if ((retval = do_request(sock, NBD_CMD_WRITE, last, tail, sizeof(tail))) < 0)
+		goto err;
+	if ((retval = do_request(sock, NBD_CMD_WRITE, 0, first, sizeof(first))) < 0)
+		goto err;
+	if ((retval = lastpage_check_both(sock, last, tail, sizeof(tail),
+					  first, sizeof(first),
+					  "after writing")) < 0)
+		goto err;
+
+	if (server_pid) {
+		if ((retval = switch_to_real_file(sock, 4096)) < 0)
+			goto err;
+		if ((retval = lastpage_check_both(sock, last, tail, sizeof(tail),
+						  first, sizeof(first),
+						  "after switching to the real file")) < 0)
+			goto err;
+	}
+	g_message("Last page test completed. No errors encountered.");
+err:
+	if (close_sock)
+		close_connection(sock, CONNECTION_CLOSE_PROPERLY);
+	return retval;
+}
+
+/* Returns whether there still is a TCP connection from the given local port,
+ * other than one in the TIME_WAIT state. */
+static bool have_connection(unsigned int port)
+{
+	static const char *files[] = { "/proc/net/tcp", "/proc/net/tcp6" };
+	unsigned int local, state;
+	char line[512];
+	bool found = false;
+	size_t i;
+
+	for (i = 0; i < G_N_ELEMENTS(files); i++) {
+		FILE *f = fopen(files[i], "r");
+
+		if (!f)
+			continue;
+		while (fgets(line, sizeof(line), f)) {
+			if (sscanf(line, " %*d: %*[0-9A-F]:%x %*[0-9A-F]:%*x %x",
+				   &local, &state) == 2 && local == port && state != 6)
+				found = true;
+		}
+		fclose(f);
+	}
+	return found;
+}
+
+/* Returns the local port of a TCP socket, or 0 on failure */
+static unsigned int local_port(int sock)
+{
+	struct sockaddr_storage addr = { 0 };
+	socklen_t addrlen = sizeof(addr);
+
+	if (getsockname(sock, (struct sockaddr *)&addr, &addrlen) < 0)
+		return 0;
+	if (addr.ss_family == AF_INET)
+		return ntohs(((struct sockaddr_in *)&addr)->sin_port);
+	if (addr.ss_family == AF_INET6)
+		return ntohs(((struct sockaddr_in6 *)&addr)->sin6_port);
+	return 0;
+}
+
+/* Send a write request with as much data as possible to a server that has been
+ * stopped, until all buffers are full */
+static int fill_connection(int sock)
+{
+	static char buf[65536];
+	const size_t len = 1 << 30;
+	struct nbd_request req;
+	struct pollfd pfd = { .fd = sock, .events = POLLOUT };
+	size_t sent = 0;
+	int retval = 0;
+
+	/* The data never gets processed, so one huge write will do */
+	req.magic = htonl(NBD_REQUEST_MAGIC);
+	req.type = htonl(NBD_CMD_WRITE);
+	req.cookie = 0;
+	req.from = 0;
+	req.len = htonl(len);
+	WRITE_ALL_ERR_RT(sock, &req, sizeof(req), err, -1,
+			 "Could not write request: %s", strerror(errno));
+	fcntl(sock, F_SETFL, fcntl(sock, F_GETFL) | O_NONBLOCK);
+	while (poll(&pfd, 1, 1000) > 0) {
+		ssize_t ret = write(sock, buf, sizeof(buf));
+
+		if (ret < 0 && errno != EAGAIN) {
+			snprintf(errstr, errstr_len, "Could not write data: %s",
+				 strerror(errno));
+			return -1;
+		}
+		if (ret > 0)
+			sent += ret;
+		if (sent > len - sizeof(buf)) {
+			snprintf(errstr, errstr_len, "Connection does not get stuck");
+			return -1;
+		}
+	}
+	g_message("Connection is stuck after %zu bytes", sent);
+err:
+	return retval;
+}
+
+/* Check that nothing tries to send data from the given port any more */
+static int check_discarded(unsigned int port)
+{
+	int i;
+
+	/* The process that handles TLS is our only child */
+	for (i = 0; i < 50 && waitpid(-1, NULL, WNOHANG) == 0; i++)
+		usleep(100000);
+	if (i == 50) {
+		snprintf(errstr, errstr_len, "TLS process still tries to send data");
+		return -1;
+	}
+	if (have_connection(port)) {
+		snprintf(errstr, errstr_len, "Kernel still tries to send data");
+		return -1;
+	}
+	return 0;
+}
+
+/* Test that data which could not be sent yet is discarded if a TLS connection is
+ * closed. To get there, stop the server and send data until all buffers are
+ * full. */
+int tlsdiscard_test(char *name, int sock, char close_sock, int testflags)
+{
+	unsigned int port = local_port(sock);
+	int serverflags = 0;
+	int retval;
+
+	if (!port) {
+		snprintf(errstr, errstr_len, "Could not get the local port");
+		return -1;
+	}
+	if ((sock =
+		 setup_connection_common(sock, name,
+				  CONNECTION_TYPE_FULL,
+				  &serverflags, testflags)) < 0) {
+		g_warning("Could not open socket: %s", errstr);
+		return -1;
+	}
+	if (kill(server_pid, SIGSTOP) < 0) {
+		snprintf(errstr, errstr_len, "Could not stop server: %s",
+			 strerror(errno));
+		return -1;
+	}
+
+	if ((retval = fill_connection(sock)) < 0)
+		goto err;
+
+	/* This is what the kernel does if it gives up on a connection */
+	shutdown(sock, SHUT_RDWR);
+	close(sock);
+
+	if ((retval = check_discarded(port)) < 0)
+		goto err;
+	g_message("TLS discard test completed. No errors encountered.");
+err:
+	kill(server_pid, SIGCONT);
+	return retval;
+}
+
 int handshake_test(char *name, int sock, char close_sock, int testflags)
 {
 	int retval = -1;
@@ -905,6 +1360,59 @@ int handshake_test(char *name, int sock, char close_sock, int testflags)
 
 	g_message("Handshake test completed. No errors encountered.");
 err:
+	return retval;
+}
+
+/* Send a request for which the server must report an error */
+static int expect_sync_error(int sock, uint32_t type, char *buf, uint32_t len,
+			     const char *what)
+{
+	int retval = do_request(sock, type, 0, buf, len);
+
+	if (retval == -2)
+		return 0;
+	if (!retval)
+		snprintf(errstr, errstr_len,
+			 "%s succeeded, but syncing should have failed", what);
+	return -1;
+}
+
+/* Test that the server reports an error if it can't sync the export. This
+ * needs a server for which syncing fails. */
+int sync_test(char *name, int sock, char close_sock, int testflags)
+{
+	char buf[4096];
+	int serverflags = 0;
+	int retval;
+
+	if ((sock =
+		 setup_connection_common(sock, name,
+				  CONNECTION_TYPE_FULL,
+				  &serverflags, testflags)) < 0) {
+		g_warning("Could not open socket: %s", errstr);
+		return -1;
+	}
+
+	/* An export with the waitfile option can't be read until the server
+	 * has switched to the real file, so wait for that. */
+	if ((retval = wait_until_readable(sock, 0)) < 0)
+		goto err;
+
+	memset(buf, 'X', sizeof(buf));
+	if ((retval = do_request(sock, NBD_CMD_WRITE, 0, buf, sizeof(buf))) < 0)
+		goto err;
+	if ((testflags & TEST_WRITE) &&
+	    (retval = expect_sync_error(sock, NBD_CMD_WRITE | NBD_CMD_FLAG_FUA,
+					buf, sizeof(buf), "FUA write")) < 0)
+		goto err;
+	if ((testflags & TEST_FLUSH) &&
+	    (retval = expect_sync_error(sock, NBD_CMD_FLUSH, NULL, 0,
+					"Flush")) < 0)
+		goto err;
+	g_message("Sync test completed. All expected errors were received.");
+err:
+	if (close_sock)
+		close_connection(sock, CONNECTION_CLOSE_PROPERLY);
 	return retval;
 }
 
@@ -1752,7 +2260,7 @@ int main(int argc, char **argv)
 		exit(EXIT_FAILURE);
 	}
 	logging(MY_NAME);
-	while ((c = getopt(argc, argv, "FN:t:owfilu:hC:K:A:H:I")) >= 0) {
+	while ((c = getopt(argc, argv, "FN:t:owfilu:hzsbW:pdC:K:A:H:I")) >= 0) {
 		switch (c) {
 		case 1:
 			handle_nonopt(optarg, &hostname, &p);
@@ -1794,6 +2302,24 @@ int main(int argc, char **argv)
 			break;
 		case 'h':
 			test = handshake_test;
+			break;
+		case 'd':
+			test = tlsdiscard_test;
+			break;
+		case 'p':
+			test = lastpage_test;
+			break;
+		case 'b':
+			test = offsets_test;
+			break;
+		case 'W':
+			server_pid = strtol(optarg, NULL, 10);
+			break;
+		case 's':
+			test = sync_test;
+			break;
+		case 'z':
+			test = zeroes_test;
 			break;
 #if HAVE_GNUTLS
 		case 'C':
