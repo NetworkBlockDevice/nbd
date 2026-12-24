@@ -1199,8 +1199,11 @@ ssize_t rawexpwrite(off_t a, const char *buf, size_t len, CLIENT *client, int fu
 	DEBUG("(WRITE to fd %d offset %llu len %u fua %d), ", fhandle, (long long unsigned)foffset, (unsigned int)len, fua);
 
 	retval = pwrite(fhandle, buf, len, foffset);
-	if(client->server->flags & F_SYNC) {
-		fsync(fhandle);
+	if(retval < 0) {
+		/* Nothing was written; don't let a sync change errno */
+	} else if(client->server->flags & F_SYNC) {
+		if(fsync(fhandle) < 0)
+			retval = -1;
 	} else if (fua) {
 
 	  /* This is where we would do the following
@@ -1238,12 +1241,15 @@ ssize_t rawexpwrite(off_t a, const char *buf, size_t len, CLIENT *client, int fu
 				SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE |
 				SYNC_FILE_RANGE_WAIT_AFTER);
 #else
-		fdatasync(fhandle);
+		if(fdatasync(fhandle) < 0)
+			retval = -1;
 #endif
 	}
 	/* close file pointer in case of treefiles */
 	if (client->server->flags & F_TREEFILES) {
+		int saved_errno = errno;
 		close(fhandle);
+		errno = saved_errno;
 	}
 	return retval;
 }
@@ -1498,13 +1504,21 @@ int rawexpsplice(int pipe, off_t a, size_t len, CLIENT *client, int dir,
 	} else {
 		retval = splice(pipe, NULL, fhandle, &foffset, len,
 				SPLICE_F_MOVE);
-		if (client->server->flags & F_SYNC)
-			fsync(fhandle);
-		else if (fua)
-			fdatasync(fhandle);
+		if (retval < 0) {
+			/* Nothing was written; don't let a sync change errno */
+		} else if (client->server->flags & F_SYNC) {
+			if (fsync(fhandle) < 0)
+				retval = -1;
+		} else if (fua) {
+			if (fdatasync(fhandle) < 0)
+				retval = -1;
+		}
 	}
-	if (client->server->flags & F_TREEFILES)
+	if (client->server->flags & F_TREEFILES) {
+		int saved_errno = errno;
 		close(fhandle);
+		errno = saved_errno;
+	}
 	return retval;
 }
 
@@ -1666,12 +1680,14 @@ int expwrite(off_t a, char *buf, size_t len, CLIENT *client, int fua) {
 		len-=wrlen ; a+=wrlen ; buf+=wrlen ;
 	}
 	if (client->server->flags & F_SYNC) {
-		fsync(client->difffile);
+		if (fsync(client->difffile) < 0)
+			return -1;
 	} else if (fua) {
 		/* open question: would it be cheaper to do multiple sync_file_ranges?
 		   as we iterate through the above?
 		 */
-		fdatasync(client->difffile);
+		if (fdatasync(client->difffile) < 0)
+			return -1;
 	}
 	return 0;
 fail:

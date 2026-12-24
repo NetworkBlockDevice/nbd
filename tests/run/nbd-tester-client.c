@@ -774,6 +774,23 @@ err:
 	return retval;
 }
 
+/* Read a block, and try again for up to 10 seconds if the server reports an
+ * error. With the waitfile option, blocks that were never written can only be
+ * read once the server has switched to the real file. */
+static int wait_until_readable(int sock, uint64_t from)
+{
+	char buf[4096];
+	int retval = -2;
+	int i;
+
+	for (i = 0; i < 100 && retval == -2; i++) {
+		if (i > 0)
+			usleep(100000);
+		retval = do_request(sock, NBD_CMD_READ, from, buf, sizeof(buf));
+	}
+	return retval;
+}
+
 int oversize_test(char *name, int sock, char close_sock, int testflags)
 {
 	int retval = 0;
@@ -1019,6 +1036,59 @@ int handshake_test(char *name, int sock, char close_sock, int testflags)
 
 	g_message("Handshake test completed. No errors encountered.");
 err:
+	return retval;
+}
+
+/* Send a request for which the server must report an error */
+static int expect_sync_error(int sock, uint32_t type, char *buf, uint32_t len,
+			     const char *what)
+{
+	int retval = do_request(sock, type, 0, buf, len);
+
+	if (retval == -2)
+		return 0;
+	if (!retval)
+		snprintf(errstr, errstr_len,
+			 "%s succeeded, but syncing should have failed", what);
+	return -1;
+}
+
+/* Test that the server reports an error if it can't sync the export. This
+ * needs a server for which syncing fails. */
+int sync_test(char *name, int sock, char close_sock, int testflags)
+{
+	char buf[4096];
+	int serverflags = 0;
+	int retval;
+
+	if ((sock =
+		 setup_connection_common(sock, name,
+				  CONNECTION_TYPE_FULL,
+				  &serverflags, testflags)) < 0) {
+		g_warning("Could not open socket: %s", errstr);
+		return -1;
+	}
+
+	/* An export with the waitfile option can't be read until the server
+	 * has switched to the real file, so wait for that. */
+	if ((retval = wait_until_readable(sock, 0)) < 0)
+		goto err;
+
+	memset(buf, 'X', sizeof(buf));
+	if ((retval = do_request(sock, NBD_CMD_WRITE, 0, buf, sizeof(buf))) < 0)
+		goto err;
+	if ((testflags & TEST_WRITE) &&
+	    (retval = expect_sync_error(sock, NBD_CMD_WRITE | NBD_CMD_FLAG_FUA,
+					buf, sizeof(buf), "FUA write")) < 0)
+		goto err;
+	if ((testflags & TEST_FLUSH) &&
+	    (retval = expect_sync_error(sock, NBD_CMD_FLUSH, NULL, 0,
+					"Flush")) < 0)
+		goto err;
+	g_message("Sync test completed. All expected errors were received.");
+err:
+	if (close_sock)
+		close_connection(sock, CONNECTION_CLOSE_PROPERLY);
 	return retval;
 }
 
@@ -1866,7 +1936,7 @@ int main(int argc, char **argv)
 		exit(EXIT_FAILURE);
 	}
 	logging(MY_NAME);
-	while ((c = getopt(argc, argv, "FN:t:owfilu:hzC:K:A:H:I")) >= 0) {
+	while ((c = getopt(argc, argv, "FN:t:owfilu:hzsC:K:A:H:I")) >= 0) {
 		switch (c) {
 		case 1:
 			handle_nonopt(optarg, &hostname, &p);
@@ -1908,6 +1978,9 @@ int main(int argc, char **argv)
 			break;
 		case 'h':
 			test = handshake_test;
+			break;
+		case 's':
+			test = sync_test;
 			break;
 		case 'z':
 			test = zeroes_test;

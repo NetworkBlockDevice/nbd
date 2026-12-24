@@ -401,6 +401,37 @@ EOF
 		./nbd-tester-client -N export1 -t "${mydir}/integrity-test.tr" -C "${certdir}/selfsigned-cert.pem" -K "${certdir}/selfsigned-key.pem" -F localhost
 		retval=$?
 	;;
+	*/syncerror)
+		# Test that a failure to sync a write is reported to the client
+		if [ "$(uname -s)" != "Linux" ]
+		then
+			exit 77
+		fi
+		cat >${conffile} <<EOF
+[generic]
+[fua]
+	exportname = $tmpnam
+	flush = true
+	fua = true
+[splice]
+	exportname = $tmpnam
+	flush = true
+	fua = true
+	splice = true
+[sync]
+	exportname = $tmpnam
+	sync = true
+EOF
+		MOCK_SYNC_FAIL=$($REALPATH $tmpnam) \
+		LD_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD }$(pwd)/libsync_mock.so" \
+		../../nbd-server -C ${conffile} -p ${pidfile} &
+		PID=$!
+		sleep $DELAY
+		./nbd-tester-client -N fua -s -w -f localhost
+		./nbd-tester-client -N splice -s -w -f localhost
+		./nbd-tester-client -N sync -w -F localhost
+		retval=$?
+	;;
 	*/connstatus)
                 export LD_PRELOAD="$(pwd)/libnl_mock.so"
 		retval=0
