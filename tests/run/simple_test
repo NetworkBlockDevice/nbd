@@ -684,6 +684,54 @@ EOF
 
 		set -e
 		;;
+	*/discardunsent)
+		# Test that data which is still queued on a dead connection is
+		# discarded, so that it can't overwrite newer data later on.
+		# That requires the client to set SO_LINGER on the sockets it
+		# passes to the kernel, and to close them afterwards.
+		cat > ${conffile} <<EOF
+[generic]
+[export]
+	exportname = $tmpnam
+EOF
+		../../nbd-server -C ${conffile} -p ${pidfile} &
+		PID=$!
+		sleep $DELAY
+
+		LD_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD }$(pwd)/libnl_mock.so"
+		export LD_PRELOAD
+		# The ioctl interface needs something it can open
+		touch ${tmpdir}/nbd0
+
+		retval=0
+		set +e
+
+		# In both cases, the connection is lost once, so that the client
+		# passes two sockets to the kernel.
+		for mode in netlink nonetlink; do
+			log=${tmpdir}/sockets.$mode
+			if [ $mode = netlink ]; then
+				opts="/dev/nbd0"
+			else
+				opts="${tmpdir}/nbd0 -nonetlink"
+			fi
+			MOCK_SOCKET_LOG=$log MOCK_PERSIST_TRIGGER=1 MOCK_PERSIST_INDEX=0 \
+			timeout 4s ../../nbd-client -N export 127.0.0.1 $opts -persist >${tmpdir}/client.out 2>&1
+			sleep $DELAY
+			if [ "$(grep -c "OK: socket discards" $log)" -eq 2 ] &&
+			   [ "$(grep -c "OK: client closed" $log)" -eq 2 ] &&
+			   ! grep -q FAIL $log
+			then
+				echo "✓ unsent data is discarded with $mode"
+			else
+				echo "✗ unsent data is not discarded with $mode"
+				cat $log ${tmpdir}/client.out
+				retval=1
+			fi
+		done
+
+		set -e
+		;;
 	*)
 		echo "E: unknown test $1"
 		exit 1

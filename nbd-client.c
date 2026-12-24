@@ -938,6 +938,21 @@ void negotiate(int *sockp, uint16_t *flags, uint32_t needed_flags, uint32_t clie
 	free(rep);
 }
 
+/* When the kernel gives up on a connection, writes that are still queued on
+ * that socket would by default be retransmitted for minutes after the last
+ * reference is closed. As the kernel resends those writes over the new
+ * connection, the server could then receive the old ones after newer writes to
+ * the same blocks, and overwrite them with stale data. Discard them instead.
+ *
+ * This only takes effect once all references to the socket are gone, so don't
+ * hold on to it after passing it to the kernel. */
+static void discard_on_close(int sock) {
+	struct linger l = { .l_onoff = 1, .l_linger = 0 };
+
+	if (setsockopt(sock, SOL_SOCKET, SO_LINGER, &l, sizeof l) < 0)
+		err("Could not set SO_LINGER: %m");
+}
+
 #if HAVE_NETLINK
 #include <sys/select.h>
 
@@ -1104,7 +1119,7 @@ static void cleanup_persist_connection(persist_connection_t *persist_conn) {
 }
 
 /* Main persist mode loop */
-static int persist_mode_main(int device_index, int *initial_sockfds, uint16_t connection_flags) {
+static int persist_mode_main(int device_index, uint16_t connection_flags) {
 	struct nl_sock *mcast_socket = NULL;
 	persist_connection_t persist_conn;
 	int driver_id;
@@ -1200,9 +1215,16 @@ static int persist_mode_main(int device_index, int *initial_sockfds, uint16_t co
 					err("Cannot allocate socket fd array");
 				}
 
-				if(reconnect_with_backoff(&persist_conn, new_sockfds) == 0
-						&& netlink_reconfigure(device_index, new_sockfds) == 0) {
-					persist_conn.link_dead = 0;
+				if(reconnect_with_backoff(&persist_conn, new_sockfds) == 0) {
+					int i;
+
+					for (i = 0; i < cur_client->nconn; i++)
+						discard_on_close(new_sockfds[i]);
+					if (netlink_reconfigure(device_index, new_sockfds) == 0)
+						persist_conn.link_dead = 0;
+					/* The kernel has its own references */
+					for (i = 0; i < cur_client->nconn; i++)
+						close(new_sockfds[i]);
 				}
 				free(new_sockfds);
 			}
@@ -1298,13 +1320,16 @@ void set_timeout(int nbd, int timeout) {
 	}
 }
 
+/* Pass the socket to the kernel, which takes its own reference, and close it */
 void finish_sock(int sock, int nbd, int swap) {
+	discard_on_close(sock);
 	if (ioctl(nbd, NBD_SET_SOCK, sock) < 0) {
 		if (errno == EBUSY)
 			err("Kernel doesn't support multiple connections\n");
 		else
 			err("Ioctl NBD_SET_SOCK failed: %m\n");
 	}
+	close(sock);
 
 #ifndef __ANDROID__
 	if (swap)
@@ -1534,6 +1559,7 @@ int main(int argc, char *argv[]) {
 		if (cur_client->force_size64)
 			cur_client->size64 = cur_client->force_size64;
 		if (netlink) {
+			discard_on_close(sock);
 			sockfds[i] = sock;
 			continue;
 		}
@@ -1568,7 +1594,10 @@ int main(int argc, char *argv[]) {
 		
 		/* If persist mode is enabled, start the monitoring loop */
 		if (cur_client->persist) {
-			return persist_mode_main(index, sockfds, flags);
+			/* The kernel has its own references */
+			for (i = 0; i < cur_client->nconn; i++)
+				close(sockfds[i]);
+			return persist_mode_main(index, flags);
 		}
 		
 		return 0;
@@ -1641,7 +1670,7 @@ int main(int argc, char *argv[]) {
 					uint64_t old_size = cur_client->size64;
 					uint16_t new_flags;
 
-					close(sock); close(nbd);
+					close(nbd);
 					for (;;) {
 						fprintf(stderr, " Reconnecting\n");
 						if (cur_client->b_unix)

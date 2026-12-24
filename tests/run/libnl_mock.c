@@ -4,7 +4,11 @@
 #include <string.h>
 #include <dlfcn.h>
 #include <unistd.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <linux/fs.h>
+#include <stdarg.h>
 #include <linux/netlink.h>
 #include <errno.h>
 #include <assert.h>
@@ -17,6 +21,7 @@
 #include <netlink/genl/ctrl.h>
 #include <netlink/attr.h>
 #include "../../nbd-netlink.h"
+#include "../../nbd.h"
 
 /* Real function pointers */
 static int (*real_genl_connect)(struct nl_sock *sock) = NULL;
@@ -72,6 +77,100 @@ static void init_real_functions(void) {
 		real_nl_wait_for_ack = dlsym(RTLD_NEXT, "nl_wait_for_ack");
 		real_nl_recvmsgs_default = dlsym(RTLD_NEXT, "nl_recvmsgs_default");
 	}
+}
+
+/* Log to the file named by $MOCK_SOCKET_LOG, as the client may have detached */
+static void socket_log(const char *text) {
+	const char *path = getenv("MOCK_SOCKET_LOG");
+	FILE *log = path ? fopen(path, "a") : NULL;
+
+	if (log) {
+		fprintf(log, "%s\n", text);
+		fclose(log);
+	}
+}
+
+/* The sockets that were passed to the "kernel" */
+static ino_t mock_sockets[16];
+static int mock_nsockets = 0;
+
+static void mock_take_socket(int fd) {
+	struct linger l = { 0 };
+	socklen_t len = sizeof(l);
+	struct stat st;
+
+	if (getsockopt(fd, SOL_SOCKET, SO_LINGER, &l, &len) < 0 || fstat(fd, &st) < 0) {
+		socket_log("FAIL: not a valid socket");
+		return;
+	}
+	socket_log(l.l_onoff && !l.l_linger ? "OK: socket discards unsent data"
+					    : "FAIL: socket keeps unsent data");
+	if (mock_nsockets < 16)
+		mock_sockets[mock_nsockets++] = st.st_ino;
+}
+
+static void mock_take_sockets(struct nlattr *sockets) {
+	struct nlattr *item;
+	int rem;
+
+	nla_for_each_nested(item, sockets, rem) {
+		struct nlattr *fd = nla_find(nla_data(item), nla_len(item), NBD_SOCK_FD);
+
+		if (fd)
+			mock_take_socket(nla_get_u32(fd));
+	}
+}
+
+/* Unsent data is only discarded once nobody holds the socket any more */
+static void mock_check_sockets_closed(void) {
+	struct stat st;
+	int fd, i;
+
+	for (fd = 0; fd < 1024; fd++) {
+		if (fstat(fd, &st) < 0 || !S_ISSOCK(st.st_mode))
+			continue;
+		for (i = 0; i < mock_nsockets; i++) {
+			if (mock_sockets[i] == st.st_ino) {
+				socket_log("FAIL: client still holds a socket");
+				return;
+			}
+		}
+	}
+	socket_log("OK: client closed its sockets");
+}
+
+/* Mock of the ioctl interface. The connection is lost once if asked to, and
+ * then the device is disconnected. */
+int ioctl(int fd, unsigned long request, ...) {
+	static int (*real_ioctl)(int, unsigned long, ...) = NULL;
+	static int do_it_count = 0;
+	va_list ap;
+	void *arg;
+
+	va_start(ap, request);
+	arg = va_arg(ap, void *);
+	va_end(ap);
+
+	switch (request) {
+	case NBD_SET_SOCK:
+		mock_take_socket((int)(intptr_t)arg);
+		return 0;
+	case NBD_DO_IT:
+		mock_check_sockets_closed();
+		errno = (do_it_count++ == 0 && getenv("MOCK_PERSIST_TRIGGER")) ? EIO : EBADR;
+		return -1;
+	case NBD_SET_BLKSIZE:
+	case NBD_SET_SIZE_BLOCKS:
+	case NBD_CLEAR_SOCK:
+	case NBD_SET_FLAGS:
+	case NBD_SET_TIMEOUT:
+	case BLKROSET:
+		return 0;
+	}
+
+	if (!real_ioctl)
+		real_ioctl = dlsym(RTLD_NEXT, "ioctl");
+	return real_ioctl(fd, request, arg);
 }
 
 /* Message validation functions */
@@ -137,6 +236,8 @@ static int validate_connect_message(struct nl_msg *msg) {
 		fprintf(stderr, "MOCK: Invalid block_size_bytes: %lu (must be power of 2)\n", block_size);
 		return -1;
 	}
+
+	mock_take_sockets(attrs[NBD_ATTR_SOCKETS]);
 
 	printf("MOCK: ✓ Connect message validation passed\n");
 	printf("MOCK:   Size: %lu, Block size: %lu, Flags: %lu\n", 
@@ -215,6 +316,8 @@ static int validate_reconfigure_message(struct nl_msg *msg) {
 		return -1;
 	}
 
+	mock_take_sockets(attrs[NBD_ATTR_SOCKETS]);
+
 	printf("MOCK: ✓ Reconfigure message validation passed\n");
 	printf("MOCK:   Device index: %u\n", nla_get_u32(attrs[NBD_ATTR_INDEX]));
 
@@ -269,6 +372,7 @@ int pselect(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, cons
 	(void)sigmask;
 
 	call_count++;
+	mock_check_sockets_closed();
 
 	if (trigger && call_count == 1) {
 		printf("MOCK: pselect() - returning ready for first persist poll\n");
